@@ -24,6 +24,12 @@ jobs:
         run: cmake --build build_host -j"$(nproc)"
       - name: Test
         run: ctest --test-dir build_host --output-on-failure
+      - name: UI build (Qt6)
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y qt6-base-dev qt6-declarative-dev
+          cmake -S ui-linux -B build_ui -DCMAKE_BUILD_TYPE=Release
+          cmake --build build_ui -j"$(nproc)"
       - name: Shell syntax
         run: |
           for f in scripts/*.sh test/*.sh; do
