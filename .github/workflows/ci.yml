@@ -27,9 +27,18 @@ jobs:
       - name: UI build (Qt6)
         run: |
           sudo apt-get update
-          sudo apt-get install -y qt6-base-dev qt6-declarative-dev libgl-dev
+          sudo apt-get install -y qt6-base-dev qt6-declarative-dev libgl-dev \
+            qml6-module-qtquick qml6-module-qtquick-controls \
+            qml6-module-qtquick-dialogs qml6-module-qtquick-layouts
           cmake -S ui-linux -B build_ui -DCMAKE_BUILD_TYPE=Release
           cmake --build build_ui -j"$(nproc)"
+          # Smoke: precisa carregar o QML e ficar no event loop (124 = timeout).
+          if timeout 5 env HOME="$RUNNER_TEMP/fakehome" QT_QPA_PLATFORM=offscreen ./build_ui/cloud-redirect-ui; then
+            echo "UI exited before the timeout"; exit 1
+          else
+            code=$?
+          fi
+          test "$code" -eq 124
       - name: Shell syntax
         run: |
           for f in scripts/*.sh test/*.sh; do
