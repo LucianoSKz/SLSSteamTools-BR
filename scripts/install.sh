@@ -194,6 +194,7 @@ for lc in sorted((steam_dir / 'userdata').glob('*/config/localconfig.vdf')):
     patch(lc, [
         (r'(ePersonaState\\":)\d+', r'\g<1>1'),
         (r'("PersonaStateDesired"[ \t]+)"\d+"', r'\g<1>"1"'),
+        (r'("SignIntoFriends"[ \t]+)"\d+"', r'\g<1>"1"'),
     ])
     # PersonaStateDesired ausente = Steam acorda Offline; inserir ao lado do
     # FriendStoreLocalPrefs/PersonaName, com a mesma indentacao.
