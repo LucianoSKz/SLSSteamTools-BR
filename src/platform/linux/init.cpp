@@ -124,13 +124,91 @@ static bool ReadConfigBool(const char* key, bool defaultVal)
 static bool NotificationsEnabled() { return ReadConfigBool("notifications_enabled", true); }
 static bool StatsSyncEnabled()     { return ReadConfigBool("stats_sync_enabled", true); }
 
+// Desktop notification via a direct D-Bus call. The hook library runs inside
+// the Steam process under pressure-vessel, whose minimal filesystem has no
+// notify-send binary, so fork+exec silently failed there. libdbus is loaded
+// with dlopen so no new build/link dependency is introduced; if it is absent
+// we fall back to the old fork+notify-send path.
+namespace NotifyDbus {
+struct DBusConnection; struct DBusMessage; struct DBusError;
+using ErrorInitFn = void (*)(DBusError*);
+using ErrorFreeFn = void (*)(DBusError*);
+using BusGetFn = DBusConnection* (*)(int, DBusError*);
+using MessageNewMethodCallFn = DBusMessage* (*)(const char*, const char*, const char*, const char*);
+using MessageAppendArgsFn = void (*)(DBusMessage*, int, ...);
+using ConnectionSendWithReplyAndBlockFn = DBusMessage* (*)(DBusConnection*, DBusMessage*, int, DBusError*);
+using MessageUnrefFn = void (*)(DBusMessage*);
+using ConnectionCloseFn = void (*)(DBusConnection*);
+using ConnectionUnrefFn = void (*)(DBusConnection*);
+using ErrorIsSetFn = int (*)(const DBusError*);
+struct Api {
+    ErrorInitFn init; ErrorFreeFn free; ErrorIsSetFn isSet;
+    BusGetFn busGet; MessageNewMethodCallFn newCall; MessageAppendArgsFn append;
+    ConnectionSendWithReplyAndBlockFn send; MessageUnrefFn unrefMsg;
+    ConnectionCloseFn close; ConnectionUnrefFn unrefConn;
+};
+inline const Api* Load()
+{
+    static Api api{};
+    static bool tried = false;
+    if (tried) return api.busGet ? &api : nullptr;
+    tried = true;
+    void* h = dlopen("libdbus-1.so.3", RTLD_LAZY | RTLD_LOCAL);
+    if (!h) return nullptr;
+    auto sym = [&](const char* n) { return dlsym(h, n); };
+    api.init = reinterpret_cast<ErrorInitFn>(sym("dbus_error_init"));
+    api.free = reinterpret_cast<ErrorFreeFn>(sym("dbus_error_free"));
+    api.isSet = reinterpret_cast<ErrorIsSetFn>(sym("dbus_error_is_set"));
+    api.busGet = reinterpret_cast<BusGetFn>(sym("dbus_bus_get"));
+    api.newCall = reinterpret_cast<MessageNewMethodCallFn>(sym("dbus_message_new_method_call"));
+    api.append = reinterpret_cast<MessageAppendArgsFn>(sym("dbus_message_append_args"));
+    api.send = reinterpret_cast<ConnectionSendWithReplyAndBlockFn>(sym("dbus_connection_send_with_reply_and_block"));
+    api.unrefMsg = reinterpret_cast<MessageUnrefFn>(sym("dbus_message_unref"));
+    api.close = reinterpret_cast<ConnectionCloseFn>(sym("dbus_connection_close"));
+    api.unrefConn = reinterpret_cast<ConnectionUnrefFn>(sym("dbus_connection_unref"));
+    if (!api.init || !api.free || !api.isSet || !api.busGet || !api.newCall ||
+        !api.append || !api.send || !api.unrefMsg || !api.close || !api.unrefConn)
+        return nullptr;
+    return &api;
+}
+inline bool Send(const char* msg, bool critical)
+{
+    const Api* api = Load();
+    if (!api) return false;
+    // DBUS_BUS_SESSION = 0
+    alignas(8) char errBuf[sizeof(void*) * 8];
+    DBusError* err = reinterpret_cast<DBusError*>(errBuf);
+    api->init(err);
+    DBusConnection* conn = api->busGet(0, err);
+    if (api->isSet(err) || !conn) { api->free(err); return false; }
+    DBusMessage* call = api->newCall("org.freedesktop.Notifications",
+                                     "/org/freedesktop/Notifications",
+                                     "org.freedesktop.Notifications", "Notify");
+    if (!call) { api->close(conn); api->unrefConn(conn); api->free(err); return false; }
+    // signature: susssasa{sv}i -- (app_name, replaces_id, app_icon, summary, body, [], {}, timeout)
+    api->append(call, 's', "SLSsteam+CloudRedirect", 'u', 0u, 's', "",
+                's', "SLSsteam+CloudRedirect", 's', msg, 'a', "s",
+                0, 'a', "{sv}", 0, 'i', critical ? 0 : 5000, '\0');
+    DBusMessage* reply = api->send(conn, call, 3000, err);
+    bool ok = reply != nullptr && !api->isSet(err);
+    if (reply) api->unrefMsg(reply);
+    api->unrefMsg(call);
+    api->close(conn);
+    api->unrefConn(conn);
+    api->free(err);
+    return ok;
+}
+} // namespace NotifyDbus
+
 static void Notify(const char* msg, bool critical = false)
 {
     if (!NotificationsEnabled()) return;
 
+    if (NotifyDbus::Send(msg, critical)) return;
+
+    // Fallback: fork+notify-send (works outside pressure-vessel).
     pid_t pid = fork();
     if (pid == 0) {
-        // Child: exec notify-send and exit
         if (critical)
             execlp("notify-send", "notify-send", "-u", "critical", "SLSsteam+CloudRedirect", msg, nullptr);
         else
