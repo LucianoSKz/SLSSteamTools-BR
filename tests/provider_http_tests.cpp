@@ -742,6 +742,20 @@ void TestGDriveRateLimitRetry() {
     CHECK0(g_rateLimitHits.load() > before);
 }
 
+void TestGDriveApiRequestExhaustion() {
+    FakeDrive drive;
+    drive.rateLimitListTimes = 10; // persistent 429 on files.list
+    auto prov = InitGDriveProvider(drive, "/fake/t.json", (int64_t)time(nullptr) + 3600);
+    uint64_t before = g_rateLimitHits.load();
+    CHECK0(prov->CheckExists("4242/777/x.sav") == ICloudProvider::ExistsStatus::Error);
+    // ApiRequest: 3 attempts (1s+2s backoff), then the 429 surfaces as Error,
+    // never as Missing (which could trigger destructive recovery paths).
+    CHECK0(g_transport.Count([](const RecordedRequest& r) {
+        return r.path.find("/drive/v3/files?q=") != std::string::npos;
+    }) == 3);
+    CHECK0(g_rateLimitHits.load() - before == 3);
+}
+
 void TestGDriveUploadBatchRollback() {
     FakeDrive drive;
     drive.failUploadForName = "bad.sav";
@@ -1177,6 +1191,19 @@ void TestOneDriveDownloadThrottleRetry() {
     }) == 2);
 }
 
+void TestOneDriveDownloadExhaustion() {
+    FakeOneDrive drive;
+    drive.PlantFile({"CloudRedirect", "4242", "777", "blobs"}, "a.sav", "never", 1700000000);
+    drive.throttleContentTimes = 10; // persistent 503 on /content
+    auto prov = InitOneDriveProvider(drive, "/fake/od.json", (int64_t)time(nullptr) + 3600);
+    std::vector<uint8_t> out;
+    CHECK0(!prov->Download("4242/777/blobs/a.sav", out));
+    // 4 attempts (0..3) with 1s+2s+3s sleeps, then give up.
+    CHECK0(g_transport.Count([](const RecordedRequest& r) {
+        return r.path.find("/content") != std::string::npos && r.host == "graph.microsoft.com";
+    }) == 4);
+}
+
 void TestOneDriveSessionUpload() {
     FakeOneDrive drive;
     auto prov = InitOneDriveProvider(drive, "/fake/od.json", (int64_t)time(nullptr) + 3600);
@@ -1516,6 +1543,22 @@ void TestS3RetryThenSuccess() {
     CHECK0(puts == 2);
 }
 
+void TestS3RetryExhaustion() {
+    int heads = 0;
+    InitS3(S3Config());
+    g_transport.handler = [&](const RecordedRequest& r) -> HttpResp {
+        if (r.path.find("versioning=") != std::string::npos) return HttpResp{403, "", "", {}};
+        if (r.method == "HEAD") { ++heads; return HttpResp{503, "", "", {}}; }
+        return HttpResp{404, "", "", {}};
+    };
+    S3Provider p;
+    CHECK0(p.Init("/fake/s3.json"));
+    // Persistent 503: 5 attempts (1+2+4+8s backoff), then Error -- critically
+    // NOT Missing, which callers may treat as "safe to recreate/delete".
+    CHECK0(p.CheckExists("k/x") == ICloudProvider::ExistsStatus::Error);
+    CHECK0(heads == 5);
+}
+
 // ---------------------------------------------------------------------------
 // S3: listing
 // ---------------------------------------------------------------------------
@@ -1759,10 +1802,12 @@ int main(int argc, char** argv) {
     if (run("TestGDriveSearchByName")) TestGDriveSearchByName();
     if (run("TestGDriveDuplicateFileCleanup")) TestGDriveDuplicateFileCleanup();
     if (run("TestGDriveRateLimitRetry")) TestGDriveRateLimitRetry();
+    if (run("TestGDriveApiRequestExhaustion")) TestGDriveApiRequestExhaustion();
     if (run("TestGDriveUploadBatchRollback")) TestGDriveUploadBatchRollback();
     if (run("TestOneDriveTokenRefreshScope")) TestOneDriveTokenRefreshScope();
     if (run("TestOneDriveSimpleUploadDownloadDelete")) TestOneDriveSimpleUploadDownloadDelete();
     if (run("TestOneDriveDownloadThrottleRetry")) TestOneDriveDownloadThrottleRetry();
+    if (run("TestOneDriveDownloadExhaustion")) TestOneDriveDownloadExhaustion();
     if (run("TestOneDriveSessionUpload")) TestOneDriveSessionUpload();
     if (run("TestOneDriveSessionUploadAbort")) TestOneDriveSessionUploadAbort();
     if (run("TestOneDriveLegacyBlobRetry")) TestOneDriveLegacyBlobRetry();
@@ -1779,6 +1824,7 @@ int main(int argc, char** argv) {
     if (run("TestS3SigningHeaders")) TestS3SigningHeaders();
     if (run("TestS3SignedPayloadAndKeyPrefix")) TestS3SignedPayloadAndKeyPrefix();
     if (run("TestS3RetryThenSuccess")) TestS3RetryThenSuccess();
+    if (run("TestS3RetryExhaustion")) TestS3RetryExhaustion();
     if (run("TestS3ListPagination")) TestS3ListPagination();
     if (run("TestS3ListTruncatedWithoutToken")) TestS3ListTruncatedWithoutToken();
     if (run("TestS3ListHttpError")) TestS3ListHttpError();
