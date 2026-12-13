@@ -44,6 +44,8 @@ static bool g_scanRetryPending = false;
 // Probe readability via write() to /dev/null. Used before g_readableRanges is populated.
 static bool CanReadMemory(const void* addr, size_t len);
 
+static bool IsWithinSteamclient(uintptr_t ptr, uintptr_t steamBase, size_t steamSize);
+
 // Walk backward page-by-page to find ELF magic (true load base).
 // Labeled-min may be offset into the file due to split PT_LOAD mappings.
 static uintptr_t FindElfBaseBackward(uintptr_t hint)
@@ -458,6 +460,26 @@ extern "C" {
 
 bool VtableHook::InstallHooks(void** vtable, VtableInfo& info)
 {
+    // A vtable from the wrong offset (or a shifted one after a client update)
+    // still resolves by RTTI, so check that every slot we patch is really a
+    // function inside steamclient.so before writing over it.
+    const uintptr_t steamBase = g_scanBase;
+    const size_t steamSize = g_scanLabeledMax > g_scanBase ? g_scanLabeledMax - g_scanBase : 0;
+    if (steamSize == 0)
+    {
+        Log::Error("Module bounds unknown; refusing to install transport hooks");
+        return false;
+    }
+    for (size_t slot : {size_t{5}, size_t{7}, size_t{8}})
+    {
+        uintptr_t fn = reinterpret_cast<uintptr_t>(vtable[slot]);
+        if (!IsWithinSteamclient(fn, steamBase, steamSize))
+        {
+            Log::Error("Transport slot %zu points outside steamclient.so (%p); refusing to hook", slot, (void*)fn);
+            return false;
+        }
+    }
+
     info.vtable = vtable;
     info.origSlot5 = vtable[5];
     info.origSlot7 = vtable[7];
