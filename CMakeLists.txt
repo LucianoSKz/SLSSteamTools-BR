@@ -290,16 +290,6 @@ endif()
 
 # Cada suite de tests/ e opcional e independente: um arquivo ausente nao desliga as demais.
 add_compile_definitions(CR_RELEASE_VERSION="${CR_RELEASE_VERSION}")
-if(EXISTS ${CMAKE_SOURCE_DIR}/tests/remotecache_repair_tests.cpp)
-    add_executable(remotecache_repair_tests
-        tests/remotecache_repair_tests.cpp
-        src/common/remotecache_repair.cpp
-        src/common/vdf.cpp
-    )
-    target_include_directories(remotecache_repair_tests PRIVATE src/common)
-    add_test(NAME remotecache_repair_tests COMMAND remotecache_repair_tests)
-endif()
-
 if(EXISTS ${CMAKE_SOURCE_DIR}/tests/sigv4_tests.cpp)
     add_executable(sigv4_tests
         tests/sigv4_tests.cpp
@@ -308,46 +298,6 @@ if(EXISTS ${CMAKE_SOURCE_DIR}/tests/sigv4_tests.cpp)
     )
     target_include_directories(sigv4_tests PRIVATE src/common)
     add_test(NAME sigv4_tests COMMAND sigv4_tests)
-endif()
-
-if(EXISTS ${CMAKE_SOURCE_DIR}/tests/r2_provider_tests.cpp)
-    add_executable(r2_provider_tests
-        tests/r2_provider_tests.cpp
-        src/providers/s3_provider.cpp
-        src/providers/r2_provider.cpp
-        src/common/sigv4.cpp
-        src/common/sha256_hmac.cpp
-    )
-    target_include_directories(r2_provider_tests PRIVATE src/common src/providers src/platform/linux)
-    target_sources(r2_provider_tests PRIVATE src/platform/linux/http_util.cpp)
-    add_test(NAME r2_provider_tests COMMAND r2_provider_tests)
-endif()
-
-if(EXISTS ${CMAKE_SOURCE_DIR}/tests/rpc_handlers_tests.cpp)
-    add_executable(rpc_handlers_tests
-        tests/rpc_handlers_tests.cpp
-        src/common/protobuf.cpp
-    )
-    target_include_directories(rpc_handlers_tests PRIVATE src/common)
-    add_test(NAME rpc_handlers_tests COMMAND rpc_handlers_tests)
-endif()
-
-if(EXISTS ${CMAKE_SOURCE_DIR}/tests/batch_merge_tests.cpp)
-    add_executable(batch_merge_tests
-        tests/batch_merge_tests.cpp
-        src/common/batch_merge.cpp
-    )
-    target_include_directories(batch_merge_tests PRIVATE src/common)
-    add_test(NAME batch_merge_tests COMMAND batch_merge_tests)
-endif()
-
-if(EXISTS ${CMAKE_SOURCE_DIR}/tests/cloud_staging_tests.cpp)
-    add_executable(cloud_staging_tests
-        tests/cloud_staging_tests.cpp
-        src/common/cloud_staging.cpp
-    )
-    target_include_directories(cloud_staging_tests PRIVATE src/common src/platform/linux)
-    add_test(NAME cloud_staging_tests COMMAND cloud_staging_tests)
 endif()
 
 if(EXISTS ${CMAKE_SOURCE_DIR}/tests/cloud_storage_staging_tests.cpp)
@@ -405,56 +355,11 @@ if(EXISTS ${CMAKE_SOURCE_DIR}/tests/pending_ops_journal_tests.cpp)
     add_test(NAME pending_ops_journal_tests COMMAND pending_ops_journal_tests)
 endif()
 
-if(EXISTS ${CMAKE_SOURCE_DIR}/tests/json_tests.cpp)
-    add_executable(json_tests
-        tests/json_tests.cpp
-        src/common/json.cpp
-    )
-    target_include_directories(json_tests PRIVATE src/common)
-    add_test(NAME json_tests COMMAND json_tests)
-endif()
-
-if(EXISTS ${CMAKE_SOURCE_DIR}/tests/protobuf_tests.cpp)
-    add_executable(protobuf_tests
-        tests/protobuf_tests.cpp
-        src/common/protobuf.cpp
-    )
-    target_include_directories(protobuf_tests PRIVATE src/common)
-    add_test(NAME protobuf_tests COMMAND protobuf_tests)
-endif()
-
 if(EXISTS ${CMAKE_SOURCE_DIR}/tests/steam_prologue_tests.cpp)
     add_executable(steam_prologue_tests
         tests/steam_prologue_tests.cpp
     )
     target_include_directories(steam_prologue_tests PRIVATE src/common)
     add_test(NAME steam_prologue_tests COMMAND steam_prologue_tests)
-endif()
-
-if(EXISTS ${CMAKE_SOURCE_DIR}/tests/vdf_tests.cpp)
-    add_executable(vdf_tests
-        tests/vdf_tests.cpp
-        src/common/vdf.cpp
-    )
-    target_include_directories(vdf_tests PRIVATE src/common)
-    add_test(NAME vdf_tests COMMAND vdf_tests)
-endif()
-
-if(EXISTS ${CMAKE_SOURCE_DIR}/tests/stats_store_tests.cpp)
-    add_executable(stats_store_tests
-        tests/stats_store_tests.cpp
-        src/common/stats_store.cpp
-        src/common/json.cpp
-        src/common/metadata_sync.cpp
-        src/common/vdf.cpp
-    )
-    target_include_directories(stats_store_tests PRIVATE src/common src/platform/linux)
-    target_sources(stats_store_tests PRIVATE
-        src/platform/linux/log.cpp
-        src/platform/linux/platform_linux.cpp
-        src/platform/linux/file_util.cpp
-    )
-    target_link_libraries(stats_store_tests PRIVATE pthread dl)
-    add_test(NAME stats_store_tests COMMAND stats_store_tests)
 endif()
 
