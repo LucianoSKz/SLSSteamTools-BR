@@ -439,6 +439,60 @@ if(EXISTS ${CMAKE_SOURCE_DIR}/tests/stats_store_tests.cpp)
     add_test(NAME stats_store_tests COMMAND stats_store_tests)
 endif()
 
+if(EXISTS ${CMAKE_SOURCE_DIR}/tests/stats_handlers_tests.cpp)
+    add_executable(stats_handlers_tests
+        tests/stats_handlers_tests.cpp
+        src/common/stats_handlers.cpp
+        src/common/stats_store.cpp
+        src/common/metadata_sync.cpp
+        src/common/json.cpp
+        src/common/vdf.cpp
+        src/common/protobuf.cpp
+        src/common/cloud_paths.cpp
+        src/platform/linux/platform_linux.cpp
+    )
+    target_include_directories(stats_handlers_tests PRIVATE src/common src/platform/linux)
+    target_link_libraries(stats_handlers_tests PRIVATE pthread dl)
+    add_test(NAME stats_handlers_tests COMMAND stats_handlers_tests)
+endif()
+
+if(EXISTS ${CMAKE_SOURCE_DIR}/tests/token_store_linux_tests.cpp)
+    add_executable(token_store_linux_tests
+        tests/token_store_linux_tests.cpp
+        src/platform/linux/token_store_linux.cpp
+        src/platform/linux/platform_linux.cpp
+    )
+    target_include_directories(token_store_linux_tests PRIVATE src/common src/platform/linux)
+    target_link_libraries(token_store_linux_tests PRIVATE pthread dl)
+    add_test(NAME token_store_linux_tests COMMAND token_store_linux_tests)
+endif()
+
+if(EXISTS ${CMAKE_SOURCE_DIR}/tests/http_transport_linux_tests.cpp)
+    add_executable(http_transport_linux_tests
+        tests/http_transport_linux_tests.cpp
+        src/platform/linux/http_transport_linux.cpp
+        src/platform/linux/platform_linux.cpp
+    )
+    target_include_directories(http_transport_linux_tests PRIVATE src/common src/platform/linux)
+    target_link_libraries(http_transport_linux_tests PRIVATE pthread dl)
+    add_test(NAME http_transport_linux_tests COMMAND http_transport_linux_tests)
+endif()
+
+if(EXISTS ${CMAKE_SOURCE_DIR}/tests/local_storage_tests.cpp)
+    add_executable(local_storage_tests
+        tests/local_storage_tests.cpp
+        src/common/local_storage.cpp
+        src/common/autocloud_scan.cpp
+        src/common/cloud_paths.cpp
+        src/common/vdf.cpp
+        src/platform/linux/platform_linux.cpp
+    )
+    target_compile_definitions(local_storage_tests PRIVATE CLOUDREDIRECT_TESTING)
+    target_include_directories(local_storage_tests PRIVATE src/common src/platform/linux)
+    target_link_libraries(local_storage_tests PRIVATE pthread dl)
+    add_test(NAME local_storage_tests COMMAND local_storage_tests)
+endif()
+
 if(EXISTS ${CMAKE_SOURCE_DIR}/tests/parser_tests.cpp)
     add_executable(parser_tests
         tests/parser_tests.cpp
