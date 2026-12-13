@@ -23,6 +23,7 @@ const char* CR_GetVersion() { return CR_VERSION_STRING; }
 #include <dlfcn.h>
 #include <unistd.h>
 #include <fcntl.h>
+#include <sys/stat.h>
 #include <signal.h>
 #include <setjmp.h>
 #include <ucontext.h>
@@ -52,6 +53,14 @@ static void DebugLog(const char* msg)
     if (g_debugFd < 0) {
         std::string path = XdgConfigHome() + "/CloudRedirect/cr_debug.log";
         g_debugFd = open(path.c_str(), O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC, 0600);
+        // Cap growth once per process: every preloaded helper appends here
+        // (mostly OnLoad/OnUnload noise), so an unbounded file soon reaches
+        // hundreds of MB. O_APPEND keeps concurrent writers at the new EOF.
+        if (g_debugFd >= 0) {
+            struct stat st {};
+            if (fstat(g_debugFd, &st) == 0 && st.st_size > 10 * 1024 * 1024)
+                ftruncate(g_debugFd, 0);
+        }
     }
     if (g_debugFd < 0)
         return;
