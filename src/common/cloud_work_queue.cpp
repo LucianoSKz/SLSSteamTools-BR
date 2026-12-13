@@ -28,6 +28,9 @@ static std::unordered_map<std::string, std::list<WorkItem>::iterator> g_uploadIn
 static std::vector<std::thread>          g_workerThreads;
 static std::atomic<bool>                 g_workerRunning{false};
 static std::atomic<int>                  g_activeWorkers{0};
+// Bumped on every Init: workers from a previous generation (possibly detached
+// mid-I/O by StopWorkers) exit instead of resurrecting under the new flag.
+static std::atomic<uint64_t>             g_workerGeneration{0};
 static std::unordered_map<std::string, int> g_activePaths;
 static std::unordered_map<std::string, int> g_activeBestEffortPaths;
 static std::unordered_map<std::string, int> g_activeDeletes;
@@ -260,7 +263,11 @@ static void RequeueFailedWorkForPrefixLocked(const std::string& prefix) {
 static void WorkerLoop(int threadId) {
     LOG("[CloudStorage] Background worker %d started", threadId);
     int consecutiveFailures = 0;
-    while (g_workerRunning) {
+    const uint64_t myGeneration = g_workerGeneration.load(std::memory_order_acquire);
+    auto stale = [myGeneration] {
+        return g_workerGeneration.load(std::memory_order_acquire) != myGeneration;
+    };
+    while (g_workerRunning && !stale()) {
         WorkItem item;
         {
             std::unique_lock<std::mutex> lock(g_queueMutex);
@@ -269,7 +276,7 @@ static void WorkerLoop(int threadId) {
                     && std::chrono::steady_clock::now() >= q.notBefore;
             };
             auto havePending = [&]() {
-                if (!g_workerRunning) return true;
+                if (!g_workerRunning || stale()) return true;
                 for (const auto& queued : g_workQueue) {
                     if (eligibleNow(queued)) return true;
                 }
@@ -288,8 +295,10 @@ static void WorkerLoop(int threadId) {
                 } else {
                     g_queueCV.wait_until(lock, soonest);
                 }
+                if (stale()) break;
                 if (!g_workerRunning && g_workQueue.empty()) break;
             }
+            if (stale()) break;
             if (!g_workerRunning && g_workQueue.empty()) break;
 
             auto workIt = std::find_if(g_workQueue.begin(), g_workQueue.end(),
@@ -325,10 +334,10 @@ static void WorkerLoop(int threadId) {
                 threadId, delayMs, consecutiveFailures);
             auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(delayMs);
             while (std::chrono::steady_clock::now() < deadline) {
-                if (g_shuttingDown.load(std::memory_order_seq_cst)) break;
+                if (g_shuttingDown.load(std::memory_order_seq_cst) || stale()) break;
                 std::this_thread::sleep_for(std::chrono::milliseconds(100));
             }
-            if (g_shuttingDown.load(std::memory_order_seq_cst)) {
+            if (g_shuttingDown.load(std::memory_order_seq_cst) || stale()) {
                 std::lock_guard<std::mutex> lk(g_queueMutex);
                 auto it = g_activePaths.find(item.cloudPath);
                 if (it != g_activePaths.end() && --it->second <= 0) g_activePaths.erase(it);
@@ -650,6 +659,10 @@ void Init(ICloudProvider* provider) {
 }
 
 void Init(ICloudProvider* provider, Reporter reporter) {
+    // Retire the previous generation before touching shared state so any
+    // detached worker exits on its own instead of running alongside the new one.
+    g_workerGeneration.fetch_add(1, std::memory_order_acq_rel);
+
     // Reuse existing workers if still running.
     if (g_workerRunning.load()) {
         StopWorkers(std::chrono::steady_clock::now() + std::chrono::seconds(5));
@@ -724,6 +737,10 @@ static void StopWorkers(std::chrono::steady_clock::time_point deadline) {
         if (t.joinable()) t.join();
     }
     g_workerThreads.clear();
+}
+
+bool HasActiveWorkers() {
+    return g_activeWorkers.load(std::memory_order_acquire) > 0;
 }
 
 void Shutdown() {

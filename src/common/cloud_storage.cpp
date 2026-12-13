@@ -852,8 +852,15 @@ void Shutdown() {
     }
 
     if (g_provider) {
-        g_provider->Shutdown();
-        g_provider.reset();
+        if (CloudWorkQueue::HasActiveWorkers()) {
+            LOG("[CloudStorage] Shutdown: queue worker still in cloud I/O; "
+                "leaking provider to avoid UAF");
+            g_provider.release();
+            g_provider = nullptr;
+        } else {
+            g_provider->Shutdown();
+            g_provider.reset();
+        }
     }
 
     LOG("[CloudStorage] Shutdown complete");

@@ -34,6 +34,10 @@ void EnqueueWork(WorkItem item);
 void DrainQueue();
 bool DrainQueueForApp(uint32_t accountId, uint32_t appId);
 bool HasPendingWorkForPrefix(const std::string& prefix);
+
+// True while any worker is inside a provider call. Shutdown() may return with
+// workers still in flight (detached); the provider must outlive them.
+bool HasActiveWorkers();
 void ClearFailedWorkForPrefix(const std::string& prefix);
 
 // Report error via installed reporter.

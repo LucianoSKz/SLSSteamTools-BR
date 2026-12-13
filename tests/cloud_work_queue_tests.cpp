@@ -272,6 +272,21 @@ void TestBestEffortDoesNotBlockAppDrain() {
     g_provider.uploadFailsLeft = 0;
 }
 
+// Re-Init retires the old generation without losing or duplicating work, and
+// leaves no worker behind between cycles.
+void TestReinitRetiresOldGeneration() {
+    for (int cycle = 0; cycle < 10; ++cycle) {
+        InitQueue();
+        const std::string p = "4242/777/saves/cycle" + std::to_string(cycle) + ".sav";
+        const int before = g_provider.uploads.load();
+        CloudWorkQueue::EnqueueWork(Upload(p, "payload"));
+        CHECK0(CloudWorkQueue::DrainQueueForApp(4242, 777));
+        CHECK0(g_provider.Has(p));
+        CHECK0(g_provider.uploads.load() - before == 1);
+        CHECK0(!CloudWorkQueue::HasActiveWorkers());
+    }
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -286,6 +301,7 @@ int main(int argc, char** argv) {
     if (run("TestQueuedUploadReplacedByNewer")) TestQueuedUploadReplacedByNewer();
     if (run("TestDeleteBarrierPreventsIdenticalDedup")) TestDeleteBarrierPreventsIdenticalDedup();
     if (run("TestBestEffortDoesNotBlockAppDrain")) TestBestEffortDoesNotBlockAppDrain();
+    if (run("TestReinitRetiresOldGeneration")) TestReinitRetiresOldGeneration();
     CloudWorkQueue::Shutdown();
     if (g_failures == 0) { std::printf("cloud_work_queue_tests: all tests passed\n"); return 0; }
     std::printf("cloud_work_queue_tests: %d failure(s)\n", g_failures);
