@@ -423,6 +423,14 @@ if(EXISTS ${CMAKE_SOURCE_DIR}/tests/protobuf_tests.cpp)
     add_test(NAME protobuf_tests COMMAND protobuf_tests)
 endif()
 
+if(EXISTS ${CMAKE_SOURCE_DIR}/tests/steam_prologue_tests.cpp)
+    add_executable(steam_prologue_tests
+        tests/steam_prologue_tests.cpp
+    )
+    target_include_directories(steam_prologue_tests PRIVATE src/common)
+    add_test(NAME steam_prologue_tests COMMAND steam_prologue_tests)
+endif()
+
 if(EXISTS ${CMAKE_SOURCE_DIR}/tests/vdf_tests.cpp)
     add_executable(vdf_tests
         tests/vdf_tests.cpp

@@ -1,4 +1,5 @@
 #include "vtable_hook.h"
+#include "steam_prologue.h"
 #include "init_stop.h"
 #include "log.h"
 
@@ -518,49 +519,7 @@ static bool IsLikelyAppCloudEnabledSlot(void** vtable, size_t slotIndex, uintptr
     if (!IsWithinSteamclient(fn, steamBase, steamSize) || !CanReadMemory(reinterpret_cast<void*>(fn), 30))
         return false;
 
-    const uint8_t* p = reinterpret_cast<const uint8_t*>(fn);
-
-#if defined(__x86_64__)
-    // x86-64: appId is the second arg; null check sits in front of the prologue,
-    // followed by the map lookup (unique across .text in the 2026-11 build).
-    if (p[0] == 0x85 && p[1] == 0xF6 &&
-        p[2] == 0x41 && p[3] == 0x54 &&
-        p[4] == 0x55 && p[5] == 0x48 && p[6] == 0x89 && p[7] == 0xFD &&
-        p[8] == 0x53 && p[9] == 0x89 && p[10] == 0xF3 &&
-        p[11] == 0x0F && p[12] == 0x84)
-        return true;
-#endif
-
-    // Pattern A (older builds): args passed via esp offsets
-    //   +0:  55 57 56 53 E8 ?? ?? ?? ??  (push ebp/edi/esi/ebx + call PIC thunk)
-    //   +9:  81 C3 ?? ?? ?? ??          (add ebx, imm32)
-    //   +15: 83 EC 0C                   (sub esp, 0x0C)
-    //   +18: 8B 74 24 24                (mov esi, [esp+0x24] - appId)
-    //   +22: 8B 7C 24 20                (mov edi, [esp+0x20] - this)
-    if (p[0] == 0x55 && p[1] == 0x57 && p[2] == 0x56 && p[3] == 0x53 && p[4] == 0xE8 &&
-        p[15] == 0x83 && p[16] == 0xEC && p[17] == 0x0C &&
-        p[18] == 0x8B && p[19] == 0x74 && p[20] == 0x24 && p[21] == 0x24 &&
-        p[22] == 0x8B && p[23] == 0x7C && p[24] == 0x24 && p[25] == 0x20)
-        return true;
-
-    // Pattern B (May 2026+): esi/ebx pushed after PIC fixup, args via ebp
-    //   +0:  55 89 E5 57 E8 ?? ?? ?? ??  (push ebp; mov ebp,esp; push edi; call PIC)
-    //   +9:  81 C7/C3 ?? ?? ?? ??       (add edi/ebx, imm32)
-    //   +15: 56 53                      (push esi; push ebx)
-    //   +17: 83 EC                      (sub esp, imm8)
-    //   +20: 8B 45 0C                   (mov eax, [ebp+0Ch] - appId arg)
-    //   +23: 85 C0                      (test eax, eax - appId null check)
-    //   +25: 0F 84                      (jz near - distinct from jnz in other methods)
-    if (p[0] == 0x55 && p[1] == 0x89 && p[2] == 0xE5 && p[3] == 0x57 && p[4] == 0xE8 &&
-        p[9] == 0x81 &&
-        p[15] == 0x56 && p[16] == 0x53 &&
-        p[17] == 0x83 && p[18] == 0xEC &&
-        p[20] == 0x8B && p[21] == 0x45 && p[22] == 0x0C &&
-        p[23] == 0x85 && p[24] == 0xC0 &&
-        p[25] == 0x0F && p[26] == 0x84)
-        return true;
-
-    return false;
+    return VtableHook::MatchesCloudEnabledPrologue(reinterpret_cast<const uint8_t*>(fn), 30);
 }
 
 static size_t ResolveCloudEnabledSlot(void** vtable, uintptr_t steamBase, size_t steamSize)
@@ -773,7 +732,18 @@ void* VtableHook::FindGlobalWithVtable(void* vtablePtr,
 
 bool VtableHook::InstallCloudEnabledHook(void** vtable, CloudEnabledHookInfo& info)
 {
-    size_t slotIndex = ResolveCloudEnabledSlot(vtable, 0, UINTPTR_MAX);
+    // Bounds from the last maps snapshot. Passing 0/SIZE_MAX would make the
+    // module check a no-op, so any method matching the prologue bytes could be
+    // hooked instead of IsCloudEnabledForApp.
+    const uintptr_t steamBase = g_scanBase;
+    const size_t steamSize = g_scanLabeledMax > g_scanBase ? g_scanLabeledMax - g_scanBase : 0;
+    if (steamSize == 0)
+    {
+        Log::Error("Module bounds unknown; refusing to hook the cloud-enabled slot");
+        return false;
+    }
+
+    size_t slotIndex = ResolveCloudEnabledSlot(vtable, steamBase, steamSize);
     if (slotIndex == SIZE_MAX)
     {
         Log::Error("Could not resolve CUserRemoteStorage cloud-enabled slot");
