@@ -38,9 +38,11 @@ def collect(build_dir):
                            capture_output=True, text=True)
         for m in SUMMARY_RE.finditer(r.stdout):
             path = m.group(1)
-            marker = "SLSSteamTools-BR/"
-            if marker in path:
-                path = path.split(marker, 1)[1]
+            # Normalize to repo-relative src/... regardless of checkout depth
+            # (CI paths contain the repo name twice: work/<repo>/<repo>/src/...).
+            idx = path.rfind("/src/")
+            if idx >= 0:
+                path = path[idx + 1:]
             if not path.startswith("src/"):
                 continue
             pct = float(m.group(2))
