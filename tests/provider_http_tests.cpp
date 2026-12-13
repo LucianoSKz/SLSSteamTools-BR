@@ -5,6 +5,7 @@
 // S3 tests use scripted responses keyed by method/URL.
 #include "cloud_provider_base.h"
 #include "google_drive_provider.h"
+#include "onedrive_provider.h"
 #include "s3_provider.h"
 #include "r2_provider.h"
 #include "http_util.h"
@@ -104,8 +105,14 @@ public:
         return g_transport.Dispatch(RecordedRequest{method, {}, fullUrl, body, headers});
     }
     HttpResp AuthenticatedGetWithRedirect(const std::string& host, const std::string& path,
-                                          const std::string&) override {
-        return g_transport.Dispatch(RecordedRequest{"GET", host, path, {}, {}});
+                                          const std::string& authHeader) override {
+        HttpResp r = g_transport.Dispatch(RecordedRequest{"GET", host, path, {}, {authHeader}});
+        if ((r.status == 302 || r.status == 301) && !r.location.empty()) {
+            // The real transport follows the redirect WITHOUT the auth header
+            // (pre-authenticated CDN URLs reject Bearer tokens).
+            return g_transport.Dispatch(RecordedRequest{"GET", {}, r.location, {}, {}});
+        }
+        return r;
     }
 };
 
@@ -752,6 +759,597 @@ void TestGDriveUploadBatchRollback() {
 }
 
 // ---------------------------------------------------------------------------
+// OneDrive: stateful fake of the Graph drive API (path-based addressing).
+// ---------------------------------------------------------------------------
+struct FakeOneDrive {
+    struct Node {
+        std::string id;
+        std::string name;
+        std::string parentId; // "root" or folder id
+        bool isFolder = false;
+        std::string content;
+        int64_t modifiedTime = 0;
+    };
+    struct Session {
+        std::vector<std::string> segs;
+        std::string buffer;
+    };
+    std::unordered_map<std::string, Node> nodes;
+    std::unordered_map<std::string, Session> sessions;
+    int64_t nextId = 1;
+    int sessionSeq = 1;
+    int pageCap = 0;
+    bool badNextLink = false;
+    int throttleContentTimes = 0;
+    int failTokenTimes = 0;
+    bool failSessionChunks = false;
+    std::string failUploadForName;
+
+    std::string NewId() { return "od" + std::to_string(nextId++); }
+
+    Node* Child(const std::string& parentId, const std::string& name) {
+        for (auto& [id, n] : nodes)
+            if (n.parentId == parentId && n.name == name) return &n;
+        return nullptr;
+    }
+    Node* Resolve(const std::vector<std::string>& segs) {
+        std::string parent = "root";
+        Node* cur = nullptr;
+        for (const auto& seg : segs) {
+            cur = Child(parent, seg);
+            if (!cur) return nullptr;
+            parent = cur->id;
+        }
+        return cur;
+    }
+    // Ensure folder chain segs[0..count) exists; nullptr if a file blocks the way.
+    Node* EnsureFolders(const std::vector<std::string>& segs, size_t count) {
+        std::string parent = "root";
+        Node* cur = nullptr;
+        for (size_t i = 0; i < count; ++i) {
+            cur = Child(parent, segs[i]);
+            if (!cur) {
+                Node nf;
+                nf.id = NewId(); nf.name = segs[i]; nf.parentId = parent; nf.isFolder = true;
+                std::string id = nf.id;
+                nodes[id] = std::move(nf);
+                cur = &nodes[id];
+            } else if (!cur->isFolder) {
+                return nullptr;
+            }
+            parent = cur->id;
+        }
+        return cur;
+    }
+    std::string PlantFile(const std::vector<std::string>& folderSegs, const std::string& name,
+                          const std::string& content, int64_t mtime) {
+        Node* parent = folderSegs.empty() ? nullptr : EnsureFolders(folderSegs, folderSegs.size());
+        Node nf;
+        nf.id = NewId(); nf.name = name;
+        nf.parentId = parent ? parent->id : "root";
+        nf.isFolder = false; nf.content = content; nf.modifiedTime = mtime;
+        std::string id = nf.id;
+        nodes[id] = std::move(nf);
+        return id;
+    }
+    Node* FindFile(const std::vector<std::string>& folderSegs, const std::string& name) {
+        Node* parent = folderSegs.empty() ? nullptr : Resolve(folderSegs);
+        if (!folderSegs.empty() && !parent) return nullptr;
+        Node* n = Child(parent ? parent->id : "root", name);
+        return (n && !n->isFolder) ? n : nullptr;
+    }
+    bool HasFile(const std::vector<std::string>& folderSegs, const std::string& name) {
+        return FindFile(folderSegs, name) != nullptr;
+    }
+    void EraseSubtree(const std::string& id) {
+        std::vector<std::string> stack{id};
+        while (!stack.empty()) {
+            std::string cur = stack.back(); stack.pop_back();
+            for (const auto& [nid, n] : nodes)
+                if (n.parentId == cur) stack.push_back(nid);
+            nodes.erase(cur);
+        }
+    }
+
+    static bool SplitItemUrl(const std::string& url, std::vector<std::string>& segs,
+                             std::string& suffix) {
+        const std::string marker = "/root:/";
+        size_t p = url.find(marker);
+        if (p == std::string::npos) return false;
+        size_t start = p + marker.size();
+        size_t colon = url.find(':', start);
+        if (colon == std::string::npos) return false;
+        std::string raw = url.substr(start, colon - start);
+        suffix = url.substr(colon + 1);
+        size_t qm = suffix.find('?');
+        if (qm != std::string::npos) suffix = suffix.substr(0, qm);
+        segs.clear();
+        size_t s = 0;
+        while (s <= raw.size()) {
+            size_t slash = raw.find('/', s);
+            size_t len = (slash == std::string::npos ? raw.size() : slash) - s;
+            segs.push_back(HttpUtil::UrlDecode(raw.substr(s, len)));
+            if (slash == std::string::npos) break;
+            s = slash + 1;
+        }
+        return true;
+    }
+
+    static Json::Value ChildJson(const Node& n) {
+        auto o = Json::Object();
+        o.objVal["id"] = Json::String(n.id);
+        o.objVal["name"] = Json::String(n.name);
+        o.objVal["size"] = Json::Number((double)(n.isFolder ? 0 : n.content.size()));
+        auto fsi = Json::Object();
+        fsi.objVal["lastModifiedDateTime"] = Json::String(HttpUtil::UnixToIso8601(n.modifiedTime));
+        o.objVal["fileSystemInfo"] = std::move(fsi);
+        if (n.isFolder) {
+            auto folder = Json::Object();
+            folder.objVal["childCount"] = Json::Number(0);
+            o.objVal["folder"] = std::move(folder);
+        }
+        return o;
+    }
+
+    HttpResp ChildrenPage(const std::string& parentId, const std::string& url) {
+        std::vector<Node*> kids;
+        for (auto& [id, n] : nodes)
+            if (n.parentId == parentId) kids.push_back(&n);
+        std::sort(kids.begin(), kids.end(),
+                  [](Node* a, Node* b) { return a->name < b->name; });
+        size_t offset = 0;
+        std::string skip = QueryParam(url, "$skiptoken");
+        if (!skip.empty()) offset = (size_t)std::strtoull(skip.c_str(), nullptr, 10);
+        size_t pageSize = kids.size();
+        if (pageCap > 0) pageSize = std::min<size_t>((size_t)pageCap, kids.size());
+        auto values = Json::Array();
+        for (size_t i = offset; i < kids.size() && i < offset + pageSize; ++i)
+            values.arrVal.push_back(ChildJson(*kids[i]));
+        auto root = Json::Object();
+        root.objVal["value"] = std::move(values);
+        if (offset + pageSize < kids.size()) {
+            root.objVal["@odata.nextLink"] = Json::String(badNextLink
+                ? "https://example.com/next"
+                : "https://graph.microsoft.com/v1.0/me/drive/items/" + parentId +
+                      "/children?$skiptoken=" + std::to_string(offset + pageSize));
+        }
+        return HttpResp{200, Json::Stringify(root), "", {}};
+    }
+
+    HttpResp Handle(const RecordedRequest& req) {
+        const std::string& url = req.path;
+        if (req.host == "login.microsoftonline.com") {
+            if (failTokenTimes > 0) {
+                --failTokenTimes;
+                return HttpResp{400, "{\"error\":\"invalid_grant\"}", "", {}};
+            }
+            auto o = Json::Object();
+            o.objVal["access_token"] = Json::String("od.token");
+            o.objVal["expires_in"] = Json::Number(3600);
+            return HttpResp{200, Json::Stringify(o), "", {}};
+        }
+        if (url.rfind("https://cdn.fake/dl/", 0) == 0) {
+            if (!req.HeaderValue("Authorization:").empty())
+                return HttpResp{401, "{}", "", {}}; // CDN rejects Bearer tokens
+            std::string id = url.substr(std::strlen("https://cdn.fake/dl/"));
+            auto it = nodes.find(id);
+            if (it == nodes.end() || it->second.isFolder) return HttpResp{404, "{}", "", {}};
+            return HttpResp{200, it->second.content, "", {}};
+        }
+        if (url.rfind("https://upload.fake/od-session/", 0) == 0) {
+            auto it = sessions.find(url);
+            if (req.method == "DELETE") {
+                sessions.erase(it);
+                return HttpResp{204, "", "", {}};
+            }
+            if (it == sessions.end()) return HttpResp{404, "{}", "", {}};
+            if (req.method == "GET") return HttpResp{200, "{}", "", {}};
+            if (req.method == "PUT") {
+                if (failSessionChunks) return HttpResp{500, "{}", "", {}};
+                std::string range = req.HeaderValue("Content-Range:");
+                size_t aPos = range.find("bytes ");
+                size_t dash = range.find('-', aPos);
+                size_t slash = range.find('/', dash);
+                if (aPos == std::string::npos || dash == std::string::npos ||
+                    slash == std::string::npos)
+                    return HttpResp{400, "{}", "", {}};
+                size_t a = (size_t)std::strtoull(range.c_str() + aPos + 6, nullptr, 10);
+                size_t b = (size_t)std::strtoull(range.c_str() + dash + 1, nullptr, 10);
+                size_t total = (size_t)std::strtoull(range.c_str() + slash + 1, nullptr, 10);
+                Session& s = it->second;
+                if (s.buffer.size() < b + 1) s.buffer.resize(b + 1);
+                if (!req.body.empty())
+                    std::memcpy(s.buffer.data() + a, req.body.data(), req.body.size());
+                if (b + 1 < total) return HttpResp{202, "{}", "", {}};
+                // finalize
+                Node* parent = EnsureFolders(s.segs, s.segs.size() - 1);
+                if (!parent) return HttpResp{500, "{}", "", {}};
+                Node* leaf = Child(parent->id, s.segs.back());
+                if (!leaf) {
+                    Node nf;
+                    nf.id = NewId(); nf.name = s.segs.back(); nf.parentId = parent->id;
+                    nf.isFolder = false;
+                    std::string id = nf.id;
+                    nodes[id] = std::move(nf);
+                    leaf = &nodes[id];
+                }
+                leaf->content = s.buffer;
+                leaf->modifiedTime = (int64_t)time(nullptr);
+                std::string id = leaf->id;
+                sessions.erase(it);
+                auto o = Json::Object();
+                o.objVal["id"] = Json::String(id);
+                return HttpResp{200, Json::Stringify(o), "", {}};
+            }
+            return HttpResp{405, "{}", "", {}};
+        }
+
+        // search
+        size_t searchMarker = url.find("/drive/root/search(q='");
+        if (searchMarker != std::string::npos) {
+            size_t qs = searchMarker + std::strlen("/drive/root/search(q='");
+            size_t qe = url.find("')", qs);
+            std::string q = HttpUtil::UrlDecode(url.substr(qs, qe - qs));
+            auto values = Json::Array();
+            for (auto& [id, n] : nodes) {
+                if (n.isFolder || n.name.find(q) == std::string::npos) continue;
+                std::vector<std::string> chain;
+                std::string cur = n.parentId;
+                while (cur != "root") {
+                    auto cit = nodes.find(cur);
+                    if (cit == nodes.end()) break;
+                    chain.push_back(cit->second.name);
+                    cur = cit->second.parentId;
+                }
+                std::string ppath = "/drive/root:";
+                for (auto rit = chain.rbegin(); rit != chain.rend(); ++rit)
+                    ppath += "/" + *rit;
+                auto o = Json::Object();
+                o.objVal["id"] = Json::String(n.id);
+                o.objVal["name"] = Json::String(n.name);
+                auto pr = Json::Object();
+                pr.objVal["path"] = Json::String(ppath);
+                o.objVal["parentReference"] = std::move(pr);
+                values.arrVal.push_back(std::move(o));
+            }
+            auto root = Json::Object();
+            root.objVal["value"] = std::move(values);
+            return HttpResp{200, Json::Stringify(root), "", {}};
+        }
+
+        // items/{id}/... endpoints
+        const std::string itemsMarker = "/me/drive/items/";
+        size_t ip = url.find(itemsMarker);
+        if (ip != std::string::npos) {
+            size_t idStart = ip + itemsMarker.size();
+            size_t idEnd = url.find_first_of("/?", idStart);
+            std::string id = url.substr(idStart, idEnd - idStart);
+            std::string rest = (idEnd == std::string::npos) ? "" : url.substr(idEnd);
+            auto it = nodes.find(id);
+            if (req.method == "GET" && rest.rfind("/children", 0) == 0) {
+                if (it == nodes.end()) return HttpResp{404, "{}", "", {}};
+                return ChildrenPage(id, url);
+            }
+            if (req.method == "GET" && rest.rfind("/content", 0) == 0) {
+                if (throttleContentTimes > 0) {
+                    --throttleContentTimes;
+                    return HttpResp{503, "{}", "", {}};
+                }
+                if (it == nodes.end()) return HttpResp{404, "{}", "", {}};
+                return HttpResp{302, "", "https://cdn.fake/dl/" + id, {}};
+            }
+            if (req.method == "PATCH") {
+                if (it == nodes.end()) return HttpResp{404, "{}", "", {}};
+                auto o = Json::Object();
+                o.objVal["id"] = Json::String(id);
+                return HttpResp{200, Json::Stringify(o), "", {}};
+            }
+            return HttpResp{404, "{}", "", {}};
+        }
+
+        // path-based endpoints: /root:/seg/seg:[suffix]
+        std::vector<std::string> segs;
+        std::string suffix;
+        if (SplitItemUrl(url, segs, suffix)) {
+            if (req.method == "GET" && suffix.empty()) {
+                Node* n = Resolve(segs);
+                if (!n) return HttpResp{404, "{}", "", {}};
+                auto o = Json::Object();
+                o.objVal["id"] = Json::String(n->id);
+                return HttpResp{200, Json::Stringify(o), "", {}};
+            }
+            if (req.method == "GET" && suffix == "/children") {
+                Node* n = Resolve(segs);
+                if (!n) return HttpResp{404, "{}", "", {}};
+                return ChildrenPage(n->id, url);
+            }
+            if (req.method == "PUT" && suffix == "/content") {
+                if (!failUploadForName.empty() && segs.back() == failUploadForName)
+                    return HttpResp{500, "{}", "", {}};
+                Node* parent = EnsureFolders(segs, segs.size() - 1);
+                if (!parent && segs.size() > 1) return HttpResp{404, "{}", "", {}};
+                std::string parentId = parent ? parent->id : "root";
+                Node* leaf = Child(parentId, segs.back());
+                if (!leaf) {
+                    Node nf;
+                    nf.id = NewId(); nf.name = segs.back(); nf.parentId = parentId;
+                    nf.isFolder = false;
+                    std::string id = nf.id;
+                    nodes[id] = std::move(nf);
+                    leaf = &nodes[id];
+                }
+                leaf->content = req.body;
+                leaf->modifiedTime = (int64_t)time(nullptr);
+                auto o = Json::Object();
+                o.objVal["id"] = Json::String(leaf->id);
+                return HttpResp{200, Json::Stringify(o), "", {}};
+            }
+            if (req.method == "POST" && suffix == "/createUploadSession") {
+                if (!failUploadForName.empty() && segs.back() == failUploadForName)
+                    return HttpResp{500, "{}", "", {}};
+                std::string surl = "https://upload.fake/od-session/" +
+                                   std::to_string(sessionSeq++);
+                sessions[surl] = Session{segs, {}};
+                auto o = Json::Object();
+                o.objVal["uploadUrl"] = Json::String(surl);
+                return HttpResp{200, Json::Stringify(o), "", {}};
+            }
+            if (req.method == "DELETE" && suffix.empty()) {
+                Node* n = Resolve(segs);
+                if (!n) return HttpResp{404, "{}", "", {}};
+                EraseSubtree(n->id);
+                return HttpResp{204, "", "", {}};
+            }
+        }
+        return HttpResp{404, "{}", "", {}};
+    }
+};
+
+std::unique_ptr<OneDriveProvider> InitOneDriveProvider(FakeOneDrive& drive,
+                                                       const std::string& tokenPath,
+                                                       int64_t expiresAt) {
+    ResetStores();
+    g_transport.handler = [&drive](const RecordedRequest& r) { return drive.Handle(r); };
+    PlantTokens(tokenPath, TokenJson("ya29.old", "rt-1", expiresAt));
+    auto prov = std::make_unique<OneDriveProvider>();
+    CHECK0(prov->Init(tokenPath));
+    return prov;
+}
+
+void TestOneDriveTokenRefreshScope() {
+    FakeOneDrive drive;
+    auto prov = InitOneDriveProvider(drive, "/fake/od.json", (int64_t)time(nullptr) - 100);
+    CHECK0(prov->CheckExists("4242/777/x.sav") == ICloudProvider::ExistsStatus::Missing);
+    bool sawScope = false;
+    for (const auto& r : g_transport.All())
+        if (r.host == "login.microsoftonline.com" &&
+            r.body.find("scope=Files.ReadWrite%20offline_access") != std::string::npos &&
+            r.body.find("grant_type=refresh_token") != std::string::npos)
+            sawScope = true;
+    CHECK0(sawScope);
+}
+
+void TestOneDriveSimpleUploadDownloadDelete() {
+    FakeOneDrive drive;
+    auto prov = InitOneDriveProvider(drive, "/fake/od.json", (int64_t)time(nullptr) + 3600);
+    const std::string content = "od-save-bytes";
+    CHECK0(prov->Upload("4242/777/blobs/a.sav",
+                         reinterpret_cast<const uint8_t*>(content.data()), content.size()));
+    CHECK0(drive.HasFile({"CloudRedirect", "4242", "777", "blobs"}, "a.sav"));
+
+    int lookupsBefore = g_transport.Count([](const RecordedRequest& r) {
+        return r.path.find("$select=id") != std::string::npos;
+    });
+    CHECK0(prov->CheckExists("4242/777/blobs/a.sav") == ICloudProvider::ExistsStatus::Exists);
+    CHECK0(g_transport.Count([](const RecordedRequest& r) {
+        return r.path.find("$select=id") != std::string::npos;
+    }) == lookupsBefore);
+
+    std::vector<uint8_t> out;
+    CHECK0(prov->Download("4242/777/blobs/a.sav", out));
+    CHECK0(std::string(out.begin(), out.end()) == content);
+    bool cdnClean = false, cdnAuthed = false;
+    for (const auto& r : g_transport.All()) {
+        if (r.path.find("cdn.fake") != std::string::npos) {
+            if (r.HeaderValue("Authorization:").empty()) cdnClean = true;
+            else cdnAuthed = true;
+        }
+    }
+    CHECK0(cdnClean && !cdnAuthed);
+
+    CHECK0(prov->Remove("4242/777/blobs/a.sav"));
+    CHECK0(!drive.HasFile({"CloudRedirect", "4242", "777", "blobs"}, "a.sav"));
+    CHECK0(prov->CheckExists("4242/777/blobs/a.sav") == ICloudProvider::ExistsStatus::Missing);
+    CHECK0(!prov->Download("4242/777/blobs/a.sav", out));
+    CHECK0(prov->Remove("4242/777/blobs/a.sav"));
+}
+
+void TestOneDriveDownloadThrottleRetry() {
+    FakeOneDrive drive;
+    drive.PlantFile({"CloudRedirect", "4242", "777", "blobs"}, "a.sav", "throttled-ok", 1700000000);
+    drive.throttleContentTimes = 1;
+    auto prov = InitOneDriveProvider(drive, "/fake/od.json", (int64_t)time(nullptr) + 3600);
+    std::vector<uint8_t> out;
+    CHECK0(prov->Download("4242/777/blobs/a.sav", out));
+    CHECK0(std::string(out.begin(), out.end()) == "throttled-ok");
+    CHECK0(g_transport.Count([](const RecordedRequest& r) {
+        return r.path.find("/content") != std::string::npos && r.host == "graph.microsoft.com";
+    }) == 2);
+}
+
+void TestOneDriveSessionUpload() {
+    FakeOneDrive drive;
+    auto prov = InitOneDriveProvider(drive, "/fake/od.json", (int64_t)time(nullptr) + 3600);
+    std::vector<uint8_t> big(11 * 1024 * 1024 + 5, 0x77);
+    CHECK0(prov->Upload("4242/777/blobs/big.bin", big.data(), big.size()));
+    std::vector<std::string> ranges;
+    for (const auto& r : g_transport.All())
+        if (r.path.find("od-session") != std::string::npos && r.method == "PUT")
+            ranges.push_back(r.HeaderValue("Content-Range:"));
+    CHECK0(ranges.size() == 2);
+    if (ranges.size() == 2) {
+        CHECK0(ranges[0].find("bytes 0-10485759/11534341") != std::string::npos);
+        CHECK0(ranges[1].find("bytes 10485760-11534340/11534341") != std::string::npos);
+    }
+    std::vector<uint8_t> out;
+    CHECK0(prov->Download("4242/777/blobs/big.bin", out));
+    CHECK0(out == big);
+}
+
+void TestOneDriveSessionUploadAbort() {
+    FakeOneDrive drive;
+    drive.failSessionChunks = true;
+    auto prov = InitOneDriveProvider(drive, "/fake/od.json", (int64_t)time(nullptr) + 3600);
+    std::vector<uint8_t> big(5 * 1024 * 1024, 0x42);
+    CHECK0(!prov->Upload("4242/777/blobs/big.bin", big.data(), big.size()));
+    bool aborted = false;
+    for (const auto& r : g_transport.All())
+        if (r.method == "DELETE" && r.path.find("od-session") != std::string::npos) aborted = true;
+    CHECK0(aborted);
+    CHECK0(!drive.HasFile({"CloudRedirect", "4242", "777", "blobs"}, "big.bin"));
+}
+
+void TestOneDriveLegacyBlobRetry() {
+    FakeOneDrive drive;
+    drive.PlantFile({"CloudRedirect", "4242", "777", "blobs"}, "a.sav", "legacy", 1700000000);
+    auto prov = InitOneDriveProvider(drive, "/fake/od.json", (int64_t)time(nullptr) + 3600);
+    const std::string sha(40, 'a');
+    const std::string content = "cas-bytes";
+    CHECK0(prov->Upload("4242/777/blobs/a.sav/" + sha,
+                         reinterpret_cast<const uint8_t*>(content.data()), content.size()));
+    CHECK0(drive.HasFile({"CloudRedirect", "4242", "777", "blobs", "a.sav"}, sha));
+    std::vector<uint8_t> out;
+    CHECK0(prov->Download("4242/777/blobs/a.sav/" + sha, out));
+    CHECK0(std::string(out.begin(), out.end()) == content);
+}
+
+void TestOneDriveListPaginationAndDecode() {
+    FakeOneDrive drive;
+    drive.pageCap = 2;
+    drive.PlantFile({"CloudRedirect", "4242", "777"}, "a%20b.sav", "1", 1700000100);
+    drive.PlantFile({"CloudRedirect", "4242", "777"}, "f2.sav", "22", 1700000200);
+    drive.PlantFile({"CloudRedirect", "4242", "777", "sub"}, "deep.sav", "333", 1700000300);
+    auto prov = InitOneDriveProvider(drive, "/fake/od.json", (int64_t)time(nullptr) + 3600);
+
+    std::vector<ICloudProvider::FileInfo> files;
+    bool complete = false;
+    CHECK0(prov->ListChecked("4242/777/", files, &complete));
+    CHECK0(complete);
+    CHECK0(files.size() == 3);
+    bool sawDecoded = false, sawDeep = false;
+    for (const auto& f : files) {
+        if (f.path == "4242/777/a b.sav") sawDecoded = true;
+        if (f.path == "4242/777/sub/deep.sav") sawDeep = true;
+    }
+    CHECK0(sawDecoded && sawDeep);
+
+    files.clear();
+    CHECK0(prov->ListChecked("4242/777/sub/", files, &complete));
+    CHECK0(files.size() == 1 && files[0].path == "4242/777/sub/deep.sav");
+}
+
+void TestOneDriveListBadNextLinkIncomplete() {
+    FakeOneDrive drive;
+    drive.pageCap = 1;
+    drive.badNextLink = true;
+    drive.PlantFile({"CloudRedirect", "4242", "777"}, "a.sav", "1", 1700000100);
+    drive.PlantFile({"CloudRedirect", "4242", "777"}, "b.sav", "2", 1700000200);
+    auto prov = InitOneDriveProvider(drive, "/fake/od.json", (int64_t)time(nullptr) + 3600);
+
+    std::vector<ICloudProvider::FileInfo> files;
+    bool complete = true;
+    CHECK0(prov->ListChecked("4242/777/", files, &complete));
+    CHECK0(!complete);
+    CHECK0(files.size() == 1);
+}
+
+void TestOneDriveListAbsentAndSubfolders() {
+    FakeOneDrive drive;
+    auto prov = InitOneDriveProvider(drive, "/fake/od.json", (int64_t)time(nullptr) + 3600);
+    std::vector<ICloudProvider::FileInfo> files;
+    bool complete = false;
+    CHECK0(prov->ListChecked("4242/777/", files, &complete));
+    CHECK0(complete && files.empty());
+
+    drive.PlantFile({"CloudRedirect", "4242", "42"}, "a.sav", "1", 1700000100);
+    drive.PlantFile({"CloudRedirect", "4242", "99"}, "b.sav", "2", 1700000200);
+    auto folders = prov->ListSubfolders("4242/");
+    CHECK0(folders.size() == 2);
+    bool saw42 = false, saw99 = false;
+    for (const auto& f : folders) {
+        if (f == "42") saw42 = true;
+        if (f == "99") saw99 = true;
+    }
+    CHECK0(saw42 && saw99);
+}
+
+void TestOneDriveSearchByName() {
+    FakeOneDrive drive;
+    drive.PlantFile({"CloudRedirect", "88", "43"}, "stats.json", "{\"hp\":10}", 1700000100);
+    drive.PlantFile({"CloudRedirect", "77", "42"}, "stats.json", "", 1700000200);
+    drive.PlantFile({"CloudRedirect", "88", "43"}, "stats.json.bak", "x", 1700000300);
+    drive.PlantFile({"CloudRedirect", "misc", "1"}, "stats.json", "y", 1700000400);
+    auto prov = InitOneDriveProvider(drive, "/fake/od.json", (int64_t)time(nullptr) + 3600);
+
+    bool supported = false;
+    auto hits = prov->SearchByName("stats.json", &supported);
+    CHECK0(supported);
+    CHECK0(hits.size() == 1);
+    if (!hits.empty()) {
+        CHECK0(hits[0].path == "88/43/stats.json");
+        CHECK0(std::string(hits[0].content.begin(), hits[0].content.end()) == "{\"hp\":10}");
+    }
+}
+
+void TestOneDriveUploadBatch() {
+    FakeOneDrive drive;
+    auto prov = InitOneDriveProvider(drive, "/fake/od.json", (int64_t)time(nullptr) + 3600);
+    const std::string existing = "here";
+    CHECK0(prov->Upload("4242/777/blobs/existing.sav",
+                         reinterpret_cast<const uint8_t*>(existing.data()), existing.size()));
+
+    auto putCount = [&](const char* needle) {
+        return g_transport.Count([needle](const RecordedRequest& r) {
+            return r.method == "PUT" && r.path.find(needle) != std::string::npos;
+        });
+    };
+    int existingPuts = putCount("existing.sav");
+
+    drive.failUploadForName = "bad.sav";
+    std::vector<ICloudProvider::UploadItem> items;
+    auto mk = [&](const std::string& path, const std::string& data) {
+        ICloudProvider::UploadItem it;
+        it.path = path;
+        it.data.assign(data.begin(), data.end());
+        items.push_back(std::move(it));
+    };
+    mk("4242/777/blobs/existing.sav", "here");
+    mk("4242/777/blobs/good.sav", "good");
+    mk("4242/777/blobs/bad.sav", "bad");
+
+    CHECK0(!prov->UploadBatch(items));
+    CHECK0(putCount("existing.sav") == existingPuts);
+    CHECK0(!drive.HasFile({"CloudRedirect", "4242", "777", "blobs"}, "good.sav"));
+    CHECK0(drive.HasFile({"CloudRedirect", "4242", "777", "blobs"}, "existing.sav"));
+
+    items.clear();
+    mk("4242/777/blobs/existing.sav", "here");
+    CHECK0(prov->UploadBatch(items));
+    CHECK0(putCount("existing.sav") == existingPuts);
+}
+
+void TestOneDriveBadPathsNoHttp() {
+    FakeOneDrive drive;
+    auto prov = InitOneDriveProvider(drive, "/fake/od.json", (int64_t)time(nullptr) + 3600);
+    const uint8_t byte = 0;
+    std::vector<uint8_t> out;
+    CHECK0(!prov->Upload("nonsense", &byte, 1));
+    CHECK0(!prov->Download("4242/4294967295/f.sav", out));
+    CHECK0(prov->CheckExists("x") == ICloudProvider::ExistsStatus::Error);
+    CHECK0(!prov->Remove(""));
+    CHECK0(g_transport.All().empty());
+}
+// ---------------------------------------------------------------------------
 // S3: config / init
 // ---------------------------------------------------------------------------
 void TestS3InitFailures() {
@@ -1162,6 +1760,18 @@ int main(int argc, char** argv) {
     if (run("TestGDriveDuplicateFileCleanup")) TestGDriveDuplicateFileCleanup();
     if (run("TestGDriveRateLimitRetry")) TestGDriveRateLimitRetry();
     if (run("TestGDriveUploadBatchRollback")) TestGDriveUploadBatchRollback();
+    if (run("TestOneDriveTokenRefreshScope")) TestOneDriveTokenRefreshScope();
+    if (run("TestOneDriveSimpleUploadDownloadDelete")) TestOneDriveSimpleUploadDownloadDelete();
+    if (run("TestOneDriveDownloadThrottleRetry")) TestOneDriveDownloadThrottleRetry();
+    if (run("TestOneDriveSessionUpload")) TestOneDriveSessionUpload();
+    if (run("TestOneDriveSessionUploadAbort")) TestOneDriveSessionUploadAbort();
+    if (run("TestOneDriveLegacyBlobRetry")) TestOneDriveLegacyBlobRetry();
+    if (run("TestOneDriveListPaginationAndDecode")) TestOneDriveListPaginationAndDecode();
+    if (run("TestOneDriveListBadNextLinkIncomplete")) TestOneDriveListBadNextLinkIncomplete();
+    if (run("TestOneDriveListAbsentAndSubfolders")) TestOneDriveListAbsentAndSubfolders();
+    if (run("TestOneDriveSearchByName")) TestOneDriveSearchByName();
+    if (run("TestOneDriveUploadBatch")) TestOneDriveUploadBatch();
+    if (run("TestOneDriveBadPathsNoHttp")) TestOneDriveBadPathsNoHttp();
     if (run("TestS3InitFailures")) TestS3InitFailures();
     if (run("TestS3VersioningProbeAtInit")) TestS3VersioningProbeAtInit();
     if (run("TestS3UploadDownloadExistsRemove")) TestS3UploadDownloadExistsRemove();

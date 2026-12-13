@@ -78,6 +78,7 @@ if(EXISTS ${CMAKE_SOURCE_DIR}/tests/provider_http_tests.cpp)
         tests/provider_http_tests.cpp
         src/common/cloud_provider_base.cpp
         src/providers/google_drive.cpp
+        src/providers/onedrive.cpp
         src/providers/s3_provider.cpp
         src/providers/r2_provider.cpp
         src/common/sigv4.cpp
