@@ -421,49 +421,56 @@ if(EXISTS ${CMAKE_SOURCE_DIR}/tests/cloud_rpc_utils_tests.cpp)
     add_test(NAME cloud_rpc_utils_tests COMMAND cloud_rpc_utils_tests)
 endif()
 
-if(EXISTS ${CMAKE_SOURCE_DIR}/tests/cloud_storage_staging_tests.cpp)
-    add_executable(cloud_storage_staging_tests
-        tests/cloud_storage_staging_tests.cpp
-        src/common/cloud_work_queue.cpp
-        src/common/cloud_storage.cpp
-        src/common/cloud_paths.cpp
-        src/common/provider_token_path.cpp
-        src/common/local_storage.cpp
-        src/common/local_metadata_store.cpp
-        src/common/legacy_metadata_cleanup.cpp
-        src/common/manifest_store.cpp
-        src/common/app_state.cpp
-        src/common/coop_yield.cpp
-        src/common/token_store.cpp
-        src/common/cloud_staging.cpp
-        src/common/pending_ops_journal.cpp
-        src/common/json.cpp
-        src/common/cloud_provider_base.cpp
-        src/common/sigv4.cpp
-        src/common/sha256_hmac.cpp
-        src/common/autocloud_scan.cpp
-        src/common/vdf.cpp
-        src/common/miniz.c
-        src/common/miniz_tdef.c
-        src/common/miniz_tinfl.c
-        src/common/miniz_zip.c
-        src/providers/google_drive.cpp
-        src/providers/onedrive.cpp
-        src/providers/local_disk_provider.cpp
-        src/providers/s3_provider.cpp
-        src/providers/r2_provider.cpp
-    )
-    target_include_directories(cloud_storage_staging_tests PRIVATE src/common src/providers src/testutil src/platform/linux)
-    target_sources(cloud_storage_staging_tests PRIVATE
-        src/platform/linux/log.cpp
-        src/platform/linux/platform_linux.cpp
-        src/platform/linux/http_util.cpp
-        src/platform/linux/http_transport_linux.cpp
-        src/platform/linux/token_store_linux.cpp
-    )
-    target_link_libraries(cloud_storage_staging_tests PRIVATE pthread dl)
-    add_test(NAME cloud_storage_staging_tests COMMAND cloud_storage_staging_tests)
-endif()
+set(CLOUD_STORAGE_TEST_SOURCES
+    src/common/cloud_work_queue.cpp
+    src/common/cloud_storage.cpp
+    src/common/cloud_paths.cpp
+    src/common/provider_token_path.cpp
+    src/common/local_storage.cpp
+    src/common/local_metadata_store.cpp
+    src/common/legacy_metadata_cleanup.cpp
+    src/common/manifest_store.cpp
+    src/common/app_state.cpp
+    src/common/coop_yield.cpp
+    src/common/token_store.cpp
+    src/common/cloud_staging.cpp
+    src/common/pending_ops_journal.cpp
+    src/common/json.cpp
+    src/common/cloud_provider_base.cpp
+    src/common/sigv4.cpp
+    src/common/sha256_hmac.cpp
+    src/common/autocloud_scan.cpp
+    src/common/vdf.cpp
+    src/common/miniz.c
+    src/common/miniz_tdef.c
+    src/common/miniz_tinfl.c
+    src/common/miniz_zip.c
+    src/providers/google_drive.cpp
+    src/providers/onedrive.cpp
+    src/providers/local_disk_provider.cpp
+    src/providers/s3_provider.cpp
+    src/providers/r2_provider.cpp
+)
+set(CLOUD_STORAGE_TEST_PLATFORM_SOURCES
+    src/platform/linux/log.cpp
+    src/platform/linux/platform_linux.cpp
+    src/platform/linux/http_util.cpp
+    src/platform/linux/http_transport_linux.cpp
+    src/platform/linux/token_store_linux.cpp
+)
+
+foreach(_cloud_test cloud_storage_staging_tests cloud_storage_tests)
+    if(EXISTS ${CMAKE_SOURCE_DIR}/tests/${_cloud_test}.cpp)
+        add_executable(${_cloud_test}
+            tests/${_cloud_test}.cpp
+            ${CLOUD_STORAGE_TEST_SOURCES}
+            ${CLOUD_STORAGE_TEST_PLATFORM_SOURCES}
+        )
+        target_include_directories(${_cloud_test} PRIVATE src/common src/providers src/testutil src/platform/linux)
+        target_link_libraries(${_cloud_test} PRIVATE pthread dl)
+        add_test(NAME ${_cloud_test} COMMAND ${_cloud_test})
+    endif()
+endforeach()
 
 if(EXISTS ${CMAKE_SOURCE_DIR}/tests/pending_ops_journal_tests.cpp)
     add_executable(pending_ops_journal_tests
