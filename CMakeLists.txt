@@ -327,6 +327,21 @@ if(EXISTS ${CMAKE_SOURCE_DIR}/tests/rpc_handlers_tests.cpp)
     add_test(NAME rpc_handlers_tests COMMAND rpc_handlers_tests)
 endif()
 
+if(EXISTS ${CMAKE_SOURCE_DIR}/tests/stats_store_tests.cpp)
+    add_executable(stats_store_tests
+        tests/stats_store_tests.cpp
+        src/common/stats_store.cpp
+        src/common/metadata_sync.cpp
+        src/common/json.cpp
+        src/common/vdf.cpp
+        src/common/cloud_paths.cpp
+        src/platform/linux/platform_linux.cpp
+    )
+    target_include_directories(stats_store_tests PRIVATE src/common src/platform/linux)
+    target_link_libraries(stats_store_tests PRIVATE pthread dl)
+    add_test(NAME stats_store_tests COMMAND stats_store_tests)
+endif()
+
 if(EXISTS ${CMAKE_SOURCE_DIR}/tests/parser_tests.cpp)
     add_executable(parser_tests
         tests/parser_tests.cpp
