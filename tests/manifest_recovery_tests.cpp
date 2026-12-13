@@ -4,6 +4,7 @@
 // faked, faithfully mirroring their provider-call semantics.
 #include "app_state.h"
 #include "manifest_store.h"
+#include "local_metadata_store.h"
 #include "local_storage.h"
 #include "cloud_metadata_paths.h"
 #include "cloud_paths.h"
@@ -237,7 +238,9 @@ void Reset() {
     std::filesystem::remove_all(g_root, ec);
     std::filesystem::create_directories(g_root + "/storage", ec);
     LocalStorage::Init(g_root + "/storage/");
+    LocalMetadataStore::Init(g_root + "/storage/");
     CloudStorage::ManifestStore_Init(g_root + "/", &g_fake);
+    CloudStorage::TokenStore_Init(g_root + "/", &g_fake);
     CloudStorage::AppState_Init(&g_fake);
 }
 
@@ -766,6 +769,128 @@ void TestDeltaNoSnapshotNewer() {
     CHECK0(d.serverCN == 0 && d.files.empty()); // can't compute deletions
 }
 
+// ---------------------------------------------------------------------------
+// TokenStore (cloud-aware root/file token persistence over LocalMetadataStore)
+// ---------------------------------------------------------------------------
+
+void TestTokenSaveRootUploads() {
+    using namespace CloudStorage;
+    Reset();
+    const uint32_t app = 7001;
+    CHECK0(SaveRootTokens(kAcct, app, {"tokA", "tokB"}));
+    auto local = LocalMetadataStore::LoadRootTokens(kAcct, app);
+    CHECK0(local.size() == 2 && local.count("tokA") == 1 && local.count("tokB") == 1);
+    auto cloud = g_fake.GetStr(Meta(app, CloudIntercept::kRootTokenFilename));
+    CHECK0(cloud.find("tokA") != std::string::npos);
+    CHECK0(cloud.find("tokB") != std::string::npos);
+}
+
+void TestTokenSaveRootUnchangedSkipsUpload() {
+    using namespace CloudStorage;
+    Reset();
+    const uint32_t app = 7002;
+    CHECK0(SaveRootTokens(kAcct, app, {"tokA"}));
+    // Corrupt the cloud copy out-of-band; an unchanged save must not rewrite it.
+    g_fake.Plant(Meta(app, CloudIntercept::kRootTokenFilename), "corrupted\n");
+    CHECK0(SaveRootTokens(kAcct, app, {"tokA"}));
+    CHECK0(g_fake.GetStr(Meta(app, CloudIntercept::kRootTokenFilename)) == "corrupted\n");
+}
+
+void TestTokenLoadRootCloudFallback() {
+    using namespace CloudStorage;
+    Reset();
+    const uint32_t app = 7003;
+    g_fake.Plant(Meta(app, CloudIntercept::kRootTokenFilename), "tokC\ntokD\n");
+    auto toks = LoadRootTokens(kAcct, app);
+    CHECK0(toks.size() == 2 && toks.count("tokC") == 1 && toks.count("tokD") == 1);
+    CHECK0(LocalMetadataStore::LoadRootTokens(kAcct, app) == toks); // persisted locally
+}
+
+void TestTokenLoadRootLegacyMigration() {
+    using namespace CloudStorage;
+    Reset();
+    const uint32_t app = 7004;
+    g_fake.Plant(Meta(app, CloudIntercept::kLegacyRootTokenFilename), "tokL\n");
+    auto toks = LoadRootTokens(kAcct, app);
+    CHECK0(toks.size() == 1 && toks.count("tokL") == 1);
+    CHECK0(g_fake.Has(Meta(app, CloudIntercept::kRootTokenFilename)));
+    CHECK0(!g_fake.Has(Meta(app, CloudIntercept::kLegacyRootTokenFilename)));
+}
+
+void TestTokenLoadRootLocalWins() {
+    using namespace CloudStorage;
+    Reset();
+    const uint32_t app = 7005;
+    CHECK0(LocalMetadataStore::SaveRootTokens(kAcct, app, {"tokLocal"}));
+    g_fake.Plant(Meta(app, CloudIntercept::kRootTokenFilename), "tokCloud\n");
+    auto toks = LoadRootTokens(kAcct, app);
+    CHECK0(toks.size() == 1 && toks.count("tokLocal") == 1);
+}
+
+void TestTokenLoadRootNoProvider() {
+    using namespace CloudStorage;
+    Reset();
+    const uint32_t app = 7006;
+    g_fake.Plant(Meta(app, CloudIntercept::kRootTokenFilename), "tokC\n");
+    TokenStore_Init(g_root + "/", nullptr);
+    CHECK0(LoadRootTokens(kAcct, app).empty());
+
+    Reset(); // restore provider wiring
+    g_fake.authenticated = false;
+    g_fake.Plant(Meta(app, CloudIntercept::kRootTokenFilename), "tokC\n");
+    CHECK0(LoadRootTokens(kAcct, app).empty());
+}
+
+void TestTokenSaveFileTokensFilters() {
+    using namespace CloudStorage;
+    Reset();
+    const uint32_t app = 7007;
+    CHECK0(LocalMetadataStore::SaveRootTokens(kAcct, app, {"tokA"}));
+    CHECK0(SaveFileTokens(kAcct, app,
+                          {{"a.sav", "tokA"}, {"b.sav", "bogus"}, {"c.sav", ""}}));
+    auto local = LocalMetadataStore::LoadFileTokens(kAcct, app);
+    CHECK0(local.count("a.sav") == 1 && local["a.sav"] == "tokA");
+    CHECK0(local.count("b.sav") == 0); // bogus root rejected
+    auto cloud = g_fake.GetStr(Meta(app, CloudIntercept::kFileTokensFilename));
+    CHECK0(cloud.find("a.sav\ttokA") != std::string::npos);
+    CHECK0(cloud.find("b.sav") == std::string::npos);
+}
+
+void TestTokenLoadFileTokensCloudFallback() {
+    using namespace CloudStorage;
+    Reset();
+    const uint32_t app = 7008;
+    CHECK0(LocalMetadataStore::SaveRootTokens(kAcct, app, {"tokA"}));
+    g_fake.Plant(Meta(app, CloudIntercept::kFileTokensFilename),
+                 "a.sav\ttokA\nb.sav\tbogus\n");
+    auto toks = LoadFileTokens(kAcct, app);
+    CHECK0(toks.size() == 1 && toks["a.sav"] == "tokA"); // bogus root filtered
+    CHECK0(LocalMetadataStore::LoadFileTokens(kAcct, app) == toks);
+}
+
+void TestTokenLoadFileTokensLegacyMigration() {
+    using namespace CloudStorage;
+    Reset();
+    const uint32_t app = 7009;
+    CHECK0(LocalMetadataStore::SaveRootTokens(kAcct, app, {"tokA"}));
+    g_fake.Plant(Meta(app, CloudIntercept::kLegacyFileTokensFilename), "a.sav\ttokA\n");
+    auto toks = LoadFileTokens(kAcct, app);
+    CHECK0(toks.size() == 1 && toks["a.sav"] == "tokA");
+    CHECK0(g_fake.Has(Meta(app, CloudIntercept::kFileTokensFilename)));
+    CHECK0(!g_fake.Has(Meta(app, CloudIntercept::kLegacyFileTokensFilename)));
+}
+
+void TestTokenSaveFileTokensUnchangedSkipsUpload() {
+    using namespace CloudStorage;
+    Reset();
+    const uint32_t app = 7010;
+    CHECK0(LocalMetadataStore::SaveRootTokens(kAcct, app, {"tokA"}));
+    CHECK0(SaveFileTokens(kAcct, app, {{"a.sav", "tokA"}}));
+    g_fake.Plant(Meta(app, CloudIntercept::kFileTokensFilename), "corrupted\n");
+    CHECK0(SaveFileTokens(kAcct, app, {{"a.sav", "tokA"}}));
+    CHECK0(g_fake.GetStr(Meta(app, CloudIntercept::kFileTokensFilename)) == "corrupted\n");
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -810,6 +935,16 @@ int main(int argc, char** argv) {
     if (run("TestDeltaEqualCN")) TestDeltaEqualCN();
     if (run("TestDeltaNewerWithSnapshot")) TestDeltaNewerWithSnapshot();
     if (run("TestDeltaNoSnapshotNewer")) TestDeltaNoSnapshotNewer();
+    if (run("TestTokenSaveRootUploads")) TestTokenSaveRootUploads();
+    if (run("TestTokenSaveRootUnchangedSkipsUpload")) TestTokenSaveRootUnchangedSkipsUpload();
+    if (run("TestTokenLoadRootCloudFallback")) TestTokenLoadRootCloudFallback();
+    if (run("TestTokenLoadRootLegacyMigration")) TestTokenLoadRootLegacyMigration();
+    if (run("TestTokenLoadRootLocalWins")) TestTokenLoadRootLocalWins();
+    if (run("TestTokenLoadRootNoProvider")) TestTokenLoadRootNoProvider();
+    if (run("TestTokenSaveFileTokensFilters")) TestTokenSaveFileTokensFilters();
+    if (run("TestTokenLoadFileTokensCloudFallback")) TestTokenLoadFileTokensCloudFallback();
+    if (run("TestTokenLoadFileTokensLegacyMigration")) TestTokenLoadFileTokensLegacyMigration();
+    if (run("TestTokenSaveFileTokensUnchangedSkipsUpload")) TestTokenSaveFileTokensUnchangedSkipsUpload();
 
     std::error_code ec;
     std::filesystem::remove_all(g_root, ec);

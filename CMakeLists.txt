@@ -62,6 +62,8 @@ if(EXISTS ${CMAKE_SOURCE_DIR}/tests/manifest_recovery_tests.cpp)
         tests/manifest_recovery_tests.cpp
         src/common/app_state.cpp
         src/common/manifest_store.cpp
+        src/common/token_store.cpp
+        src/common/local_metadata_store.cpp
         src/common/local_storage.cpp
         src/common/coop_yield.cpp
         src/common/json.cpp
@@ -89,6 +91,17 @@ if(EXISTS ${CMAKE_SOURCE_DIR}/tests/provider_http_tests.cpp)
     target_include_directories(provider_http_tests PRIVATE src/common src/providers src/platform/linux)
     target_link_libraries(provider_http_tests PRIVATE pthread dl)
     add_test(NAME provider_http_tests COMMAND provider_http_tests)
+endif()
+
+if(EXISTS ${CMAKE_SOURCE_DIR}/tests/legacy_cleanup_tests.cpp)
+    add_executable(legacy_cleanup_tests
+        tests/legacy_cleanup_tests.cpp
+        src/common/legacy_metadata_cleanup.cpp
+        src/platform/linux/platform_linux.cpp
+    )
+    target_include_directories(legacy_cleanup_tests PRIVATE src/common src/platform/linux)
+    target_link_libraries(legacy_cleanup_tests PRIVATE pthread dl)
+    add_test(NAME legacy_cleanup_tests COMMAND legacy_cleanup_tests)
 endif()
 
 set(COMMON_SOURCES
