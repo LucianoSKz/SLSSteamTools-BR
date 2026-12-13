@@ -22,8 +22,11 @@ inline uint32_t ExtractAppId(const char* method, const std::vector<PB::Field>& b
     else if (std::strcmp(method, RPC_SUSPEND_SESSION) == 0) fieldNum = 1;
     else if (std::strcmp(method, RPC_RESUME_SESSION) == 0) fieldNum = 1;
 
+    // appId arrives over IPC: reject a non-numeric field instead of reading
+    // whatever byte length happened to land in varintVal.
     auto* f = PB::FindField(body, fieldNum);
-    return f ? static_cast<uint32_t>(f->varintVal) : 0;
+    if (!f || f->wireType == PB::LengthDelimited) return 0;
+    return static_cast<uint32_t>(f->varintVal);
 }
 
 inline PB::Writer BuildBeginBatchResponseBody(uint64_t batchId, uint64_t changeNumber) {

@@ -300,6 +300,15 @@ if(EXISTS ${CMAKE_SOURCE_DIR}/tests/sigv4_tests.cpp)
     add_test(NAME sigv4_tests COMMAND sigv4_tests)
 endif()
 
+if(EXISTS ${CMAKE_SOURCE_DIR}/tests/cloud_rpc_utils_tests.cpp)
+    add_executable(cloud_rpc_utils_tests
+        tests/cloud_rpc_utils_tests.cpp
+        src/common/protobuf.cpp
+    )
+    target_include_directories(cloud_rpc_utils_tests PRIVATE src/common)
+    add_test(NAME cloud_rpc_utils_tests COMMAND cloud_rpc_utils_tests)
+endif()
+
 if(EXISTS ${CMAKE_SOURCE_DIR}/tests/cloud_storage_staging_tests.cpp)
     add_executable(cloud_storage_staging_tests
         tests/cloud_storage_staging_tests.cpp
