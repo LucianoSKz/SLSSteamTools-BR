@@ -42,17 +42,20 @@ std::string ReadFile(const std::filesystem::path& path) {
     return std::string(std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>());
 }
 
-bool HasConflictCopy(const std::string& name) {
+// Path of the preserved copy for `name`, or empty.
+std::filesystem::path ConflictCopy(const std::string& name) {
     auto dir = g_root / "conflicts" / std::to_string(kAccount) / std::to_string(kApp);
     std::error_code ec;
-    if (!std::filesystem::exists(dir, ec)) return false;
+    if (!std::filesystem::exists(dir, ec)) return {};
     for (const auto& entry : std::filesystem::recursive_directory_iterator(dir, ec)) {
         const auto fname = entry.path().filename().string();
         if (fname.rfind(name + ".", 0) == 0 && fname.size() > 8 &&
-            fname.compare(fname.size() - 6, 6, ".local") == 0) return true;
+            fname.compare(fname.size() - 6, 6, ".local") == 0) return entry.path();
     }
-    return false;
+    return {};
 }
+
+bool HasConflictCopy(const std::string& name) { return !ConflictCopy(name).empty(); }
 
 void Reset() {
     std::error_code ec;
@@ -72,7 +75,24 @@ void TestStaleBlobRemovedButPreserved() {
     CloudStorage::RemoveLocalBlobsNotInCloud(kAccount, kApp, {"other.sav"}, g_root.string() + "/");
 
     CHECK(!std::filesystem::exists(save));
-    CHECK(HasConflictCopy("save01.sav"));
+    auto copy = ConflictCopy("save01.sav");
+    CHECK(!copy.empty());
+    CHECK(ReadFile(copy) == "progress-42");
+}
+
+// A failed preservation must abort the delete: losing the save is worse than
+// carrying a stale blob to the next sync.
+void TestRemovalAbortedWhenPreservationFails() {
+    Reset();
+    auto save = AppDir() / "save03.sav";
+    WriteFile(save, "keep-me");
+    // A regular file where the conflicts tree belongs makes every copy fail.
+    WriteFile(g_root / "conflicts" / "4242", "not a directory");
+
+    CloudStorage::RemoveLocalBlobsNotInCloud(kAccount, kApp, {"other.sav"}, g_root.string() + "/");
+
+    CHECK(std::filesystem::exists(save));
+    CHECK(ReadFile(save) == "keep-me");
 }
 
 void TestCloudBlobKept() {
@@ -129,6 +149,7 @@ int main() {
     TestCloudBlobKept();
     TestReservedFilesKept();
     TestStaleBlobInSubdirRemoved();
+    TestRemovalAbortedWhenPreservationFails();
     TestMissingAppDirIsNoop();
 
     std::error_code ec;
