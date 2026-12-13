@@ -844,6 +844,12 @@ void Shutdown() {
     ManifestStore_Init("", nullptr);
     TokenStore_Init("", nullptr);
     AppState_Shutdown();
+    {
+        // Listing cache outlives the provider; a stale entry would make the next
+        // GC run against a different account's blobs.
+        std::lock_guard<std::mutex> lk(g_blobListingCacheMtx);
+        g_blobListingCache.clear();
+    }
 
     if (g_provider) {
         g_provider->Shutdown();

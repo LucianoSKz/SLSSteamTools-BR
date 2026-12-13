@@ -177,6 +177,16 @@ void AppState_Init(ICloudProvider* provider) {
 
 void AppState_Shutdown() {
     g_stateProvider = nullptr;
+    // Caches are heap-leaked on purpose (no static-dtor order hazard); without
+    // this, a provider switch keeps serving the previous account's state.
+    {
+        std::lock_guard<std::mutex> lk(g_serveCacheMtx);
+        g_serveCache.clear();
+    }
+    {
+        std::lock_guard<std::mutex> lk(g_pendingPublishMtx);
+        g_pendingPublish.clear();
+    }
 }
 
 bool CloudAppState::hasActiveSession() const {
