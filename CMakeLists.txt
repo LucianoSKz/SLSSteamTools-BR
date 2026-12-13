@@ -73,6 +73,23 @@ if(EXISTS ${CMAKE_SOURCE_DIR}/tests/manifest_recovery_tests.cpp)
     add_test(NAME manifest_recovery_tests COMMAND manifest_recovery_tests)
 endif()
 
+if(EXISTS ${CMAKE_SOURCE_DIR}/tests/provider_http_tests.cpp)
+    add_executable(provider_http_tests
+        tests/provider_http_tests.cpp
+        src/common/cloud_provider_base.cpp
+        src/providers/google_drive.cpp
+        src/providers/s3_provider.cpp
+        src/providers/r2_provider.cpp
+        src/common/sigv4.cpp
+        src/common/sha256_hmac.cpp
+        src/common/json.cpp
+        src/platform/linux/http_util.cpp
+    )
+    target_include_directories(provider_http_tests PRIVATE src/common src/providers src/platform/linux)
+    target_link_libraries(provider_http_tests PRIVATE pthread dl)
+    add_test(NAME provider_http_tests COMMAND provider_http_tests)
+endif()
+
 set(COMMON_SOURCES
     src/common/protobuf.cpp
     src/common/json.cpp
