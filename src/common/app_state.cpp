@@ -406,17 +406,23 @@ static StateFetchResult FetchCloudStateLive(uint32_t accountId, uint32_t appId,
                         std::string filename = fi.path.substr(blobPrefix.size());
                         if (filename.empty() || CloudIntercept::IsReservedBlobFilename(filename))
                             continue;
-                        // Strip CAS SHA leaf: "subdir/file.sav/a1b2c3..." -> "subdir/file.sav"
+                        // Strip CAS SHA leaf: "subdir/file.sav/a1b2c3..." -> "subdir/file.sav".
+                        // The leaf IS the content SHA; record it so the rebuilt
+                        // entry survives manifest verification instead of
+                        // looking like a phantom with an unknown hash.
+                        std::string leafSha;
                         size_t lastSlash = filename.rfind('/');
                         if (lastSlash != std::string::npos && lastSlash + 1 < filename.size()) {
                             std::string leaf = filename.substr(lastSlash + 1);
                             if (leaf.size() == 40 &&
                                 leaf.find_first_not_of("0123456789abcdef") == std::string::npos) {
                                 filename = filename.substr(0, lastSlash);
+                                leafSha = leaf;
                             }
                         }
                         if (filename.empty()) continue;
                         FileEntry fe;
+                        if (!leafSha.empty()) fe.sha = HexToSha(leafSha);
                         fe.size = fi.size;
                         fe.timestamp = fi.modifiedTime;
                         // CAS dedup: if multiple SHAs exist for same file, keep largest (latest upload).

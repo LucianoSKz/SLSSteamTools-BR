@@ -4,6 +4,8 @@
 #include "local_storage.h"
 #include "file_util.h"
 #include "cloud_metadata_paths.h"
+#include "app_state.h"
+#include "local_metadata_store.h"
 
 #include <cstdio>
 #include <cstring>
@@ -31,6 +33,8 @@ struct FakeProvider : ICloudProvider {
     bool authenticated = true;
     bool listComplete = true;
     bool listFails = false;
+    int uploadFailsLeft = 0;
+    std::unordered_set<std::string> failDownloads;
     int  downloads = 0;
     std::vector<std::string> downloadedPaths;
 
@@ -41,6 +45,7 @@ struct FakeProvider : ICloudProvider {
 
     bool Upload(const std::string& path, const uint8_t* data, size_t len) override {
         std::lock_guard<std::mutex> lk(mu);
+        if (uploadFailsLeft > 0) { --uploadFailsLeft; return false; }
         store[path] = std::vector<uint8_t>(data, data + len);
         mtimes[path] = (uint64_t)std::time(nullptr);
         return true;
@@ -49,6 +54,7 @@ struct FakeProvider : ICloudProvider {
         std::lock_guard<std::mutex> lk(mu);
         ++downloads;
         downloadedPaths.push_back(path);
+        if (failDownloads.count(path)) { out.clear(); return false; }
         auto it = store.find(path);
         if (it == store.end()) { out.clear(); return false; }
         out = it->second;
@@ -124,6 +130,39 @@ std::string CasPath(const std::string& name, const std::string& data) {
     return CloudStorage::CloudBlobPathByNameAndSHA(kAccount, kApp, name, ShaHex(data));
 }
 
+std::string MetaPath(const char* name) {
+    return CloudStorage::CloudMetadataPath(kAccount, kApp, name);
+}
+
+void PutMeta(const char* name, const std::string& content) {
+    g_provider->Put(MetaPath(name), content);
+}
+
+bool PlantLocal(const std::string& name, const std::string& content) {
+    return LocalStorage::WriteFileNoIncrement(kAccount, kApp, name,
+        reinterpret_cast<const uint8_t*>(content.data()), content.size());
+}
+
+int DownloadsOf(const std::string& path) {
+    int n = 0;
+    for (const auto& p : g_provider->downloadedPaths)
+        if (p == path) ++n;
+    return n;
+}
+
+// Preserved pre-sync copy of a blob under conflicts/, or empty path.
+std::filesystem::path ConflictCopyOf(const std::string& name) {
+    auto dir = g_root / "conflicts" / std::to_string(kAccount) / std::to_string(kApp);
+    std::error_code ec;
+    if (!std::filesystem::exists(dir, ec)) return {};
+    for (const auto& entry : std::filesystem::recursive_directory_iterator(dir, ec)) {
+        const auto fname = entry.path().filename().string();
+        if (fname.rfind(name + ".", 0) == 0 && fname.size() > 6 &&
+            fname.compare(fname.size() - 6, 6, ".local") == 0) return entry.path();
+    }
+    return {};
+}
+
 void Reset() {
     CloudStorage::Shutdown();
     std::error_code ec;
@@ -132,6 +171,7 @@ void Reset() {
     // LocalStorage resolves blobs under <base>/<acct>/<app>/; CloudStorage's
     // blob cache lives under <localRoot>storage/, so point LocalStorage at it.
     LocalStorage::Init((g_root / "storage").string() + "/");
+    LocalMetadataStore::Init((g_root / "storage").string() + "/");
     auto fake = std::make_unique<FakeProvider>();
     g_provider = fake.get();
     CloudStorage::Init(g_root.string() + "/", std::move(fake));
@@ -140,6 +180,8 @@ void Reset() {
 void Drain() { CloudWorkQueue::DrainQueue(); }
 
 std::string ReadLocal(const std::filesystem::path& p) {
+    std::error_code ec;
+    if (!std::filesystem::is_regular_file(p, ec)) return "";
     std::ifstream in(p, std::ios::binary);
     return std::string(std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>());
 }
@@ -381,6 +423,368 @@ void TestRetrieveBlobLocalOnly() {
     CHECK0(CloudStorage::GarbageCollectBlobs(kAccount, kApp) == -1);
 }
 
+// ---------------------------------------------------------------------------
+// SyncFromCloud
+// ---------------------------------------------------------------------------
+
+// Empty local cache, cloud has CN + CAS and legacy blobs: everything lands
+// locally and the local CN advances only after promotion.
+void TestSyncFreshPull() {
+    Reset();
+    PutMeta(CloudIntercept::kCNFilename, "5");
+    g_provider->Put(CasPath("a.sav", "A"), "A");
+    g_provider->Put("4242/777/blobs/old.sav", "OLD");
+
+    CHECK0(CloudStorage::SyncFromCloud(kAccount, kApp));
+    CHECK0(ReadLocal(AppDir() / "a.sav") == "A");
+    CHECK0(ReadLocal(AppDir() / "old.sav") == "OLD");
+    CHECK0(LocalStorage::GetChangeNumber(kAccount, kApp) == 5);
+    // The post-sync legacy migration rebuilds state from the blob listing;
+    // the CAS leaf IS the SHA, so the applied manifest must carry it.
+    auto manifest = CloudStorage::LoadLocalManifest(kAccount, kApp);
+    CHECK0(manifest.count("a.sav") == 1 &&
+           manifest["a.sav"].sha == FileUtil::SHA1("A", 1));
+}
+
+// Regression: a fresh pull must lay CAS blobs down as plain files, so the
+// next (manifest-driven) sync can still promote newer versions over them.
+void TestSyncFreshPullThenNewerUpdate() {
+    Reset();
+    PutMeta(CloudIntercept::kCNFilename, "5");
+    g_provider->Put(CasPath("a.sav", "A"), "A");
+    CloudStorage::CloudAppState state;
+    state.cn = 5;
+    CloudStorage::FileEntry feA;
+    feA.sha = FileUtil::SHA1("A", 1); feA.timestamp = 100; feA.size = 1;
+    state.files["a.sav"] = feA;
+    g_provider->Put(MetaPath("state.cloudredirect"), CloudStorage::SerializeState(state));
+
+    CHECK0(CloudStorage::SyncFromCloud(kAccount, kApp));
+    CHECK0(!std::filesystem::is_directory(AppDir() / "a.sav"));
+    CHECK0(ReadLocal(AppDir() / "a.sav") == "A");
+    CHECK0(LocalStorage::GetChangeNumber(kAccount, kApp) == 5);
+
+    // Cloud moves to CN 6 with new content. This sync still downloads by the
+    // pre-sync manifest (old SHA) and applies the new state afterwards; the
+    // CN must advance and the cache must stay a plain file.
+    g_provider->Put(CasPath("a.sav", "A2"), "A2");
+    PutMeta(CloudIntercept::kCNFilename, "6");
+    CloudStorage::CloudAppState state2 = state;
+    state2.cn = 6;
+    state2.files["a.sav"].sha = FileUtil::SHA1("A2", 2);
+    state2.files["a.sav"].size = 2;
+    g_provider->Put(MetaPath("state.cloudredirect"), CloudStorage::SerializeState(state2));
+
+    CHECK0(CloudStorage::SyncFromCloud(kAccount, kApp));
+    CHECK0(LocalStorage::GetChangeNumber(kAccount, kApp) == 6);
+    CHECK0(!std::filesystem::is_directory(AppDir() / "a.sav"));
+    CHECK0(ReadLocal(AppDir() / "a.sav") == "A");
+    auto manifest = CloudStorage::LoadLocalManifest(kAccount, kApp);
+    CHECK0(manifest.count("a.sav") == 1 &&
+           manifest["a.sav"].sha == FileUtil::SHA1("A2", 2));
+}
+
+// CNs already equal and blob cached: sync is a no-op for blobs.
+void TestSyncAlreadyCurrentSkipsBlobs() {
+    Reset();
+    CHECK0(PlantLocal("a.sav", "A"));
+    LocalStorage::SetChangeNumber(kAccount, kApp, 5);
+    PutMeta(CloudIntercept::kCNFilename, "5");
+    g_provider->Put(CasPath("a.sav", "A"), "A");
+
+    CHECK0(!CloudStorage::SyncFromCloud(kAccount, kApp));
+    CHECK0(DownloadsOf(CasPath("a.sav", "A")) == 0);
+    CHECK0(ReadLocal(AppDir() / "a.sav") == "A");
+}
+
+// Cloud CN ahead: manifest-driven download promotes over the stale local
+// copy, preserving it as a conflict copy; cloud state is then applied to
+// the local manifest (but files missing from the pre-sync manifest are not
+// fetched by this sync).
+void TestSyncCloudNewerPromotesWithConflictCopy() {
+    Reset();
+    CloudStorage::Manifest manifest;
+    manifest["a.sav"] = {FileUtil::SHA1("A", 1), 100, 1};
+    CHECK0(CloudStorage::SaveManifestLocal(kAccount, kApp, manifest));
+    CHECK0(PlantLocal("a.sav", "stale"));
+    LocalStorage::SetChangeNumber(kAccount, kApp, 3);
+
+    PutMeta(CloudIntercept::kCNFilename, "7");
+    g_provider->Put(CasPath("a.sav", "A"), "A");
+    g_provider->Put(CasPath("b.sav", "B"), "B");
+    CloudStorage::CloudAppState state;
+    state.cn = 7;
+    CloudStorage::FileEntry feA;
+    feA.sha = FileUtil::SHA1("A", 1); feA.timestamp = 100; feA.size = 1;
+    CloudStorage::FileEntry feB;
+    feB.sha = FileUtil::SHA1("B", 1); feB.timestamp = 100; feB.size = 1;
+    state.files["a.sav"] = feA;
+    state.files["b.sav"] = feB;
+    g_provider->Put(MetaPath("state.cloudredirect"), CloudStorage::SerializeState(state));
+
+    CHECK0(CloudStorage::SyncFromCloud(kAccount, kApp));
+    CHECK0(ReadLocal(AppDir() / "a.sav") == "A");
+    auto copy = ConflictCopyOf("a.sav");
+    CHECK0(!copy.empty());
+    if (!copy.empty()) CHECK0(ReadLocal(copy) == "stale");
+    CHECK0(LocalStorage::GetChangeNumber(kAccount, kApp) == 7);
+    CHECK0(!std::filesystem::exists(AppDir() / "b.sav"));
+    CHECK0(CloudStorage::LoadLocalManifest(kAccount, kApp).count("b.sav") == 1);
+}
+
+// A blob that fails to download aborts promotion: local files, CN and the
+// merged root tokens all stay at their pre-sync values.
+void TestSyncBlobFailureRollsBack() {
+    Reset();
+    CloudStorage::Manifest manifest;
+    manifest["a.sav"] = {FileUtil::SHA1("A", 1), 100, 1};
+    CHECK0(CloudStorage::SaveManifestLocal(kAccount, kApp, manifest));
+    CHECK0(PlantLocal("a.sav", "stale"));
+    LocalStorage::SetChangeNumber(kAccount, kApp, 3);
+    CHECK0(LocalMetadataStore::SaveRootTokens(kAccount, kApp, {"tokOld"}));
+
+    PutMeta(CloudIntercept::kCNFilename, "7");
+    PutMeta(CloudIntercept::kRootTokenFilename, "tokNew\n");
+    g_provider->Put(CasPath("a.sav", "A"), "A");
+    g_provider->failDownloads.insert(CasPath("a.sav", "A"));
+
+    CHECK0(!CloudStorage::SyncFromCloud(kAccount, kApp));
+    CHECK0(ReadLocal(AppDir() / "a.sav") == "stale");
+    CHECK0(LocalStorage::GetChangeNumber(kAccount, kApp) == 3);
+    auto tokens = LocalMetadataStore::LoadRootTokens(kAccount, kApp);
+    CHECK0(tokens.size() == 1 && tokens.count("tokOld") == 1);
+    CHECK0(ConflictCopyOf("a.sav").empty());
+}
+
+// Listing failure with a newer cloud CN: rollback (tokens restored, CN held).
+void TestSyncListingFailureRollsBack() {
+    Reset();
+    LocalStorage::SetChangeNumber(kAccount, kApp, 3);
+    CHECK0(LocalMetadataStore::SaveRootTokens(kAccount, kApp, {"tokOld"}));
+    PutMeta(CloudIntercept::kCNFilename, "7");
+    PutMeta(CloudIntercept::kRootTokenFilename, "tokNew\n");
+    g_provider->listFails = true;
+
+    CHECK0(!CloudStorage::SyncFromCloud(kAccount, kApp));
+    CHECK0(LocalStorage::GetChangeNumber(kAccount, kApp) == 3);
+    auto tokens = LocalMetadataStore::LoadRootTokens(kAccount, kApp);
+    CHECK0(tokens.size() == 1 && tokens.count("tokOld") == 1);
+}
+
+// Equal CNs: cloud root tokens merge into local; file tokens pointing at
+// roots outside the valid set are rejected.
+void TestSyncTokenMergeAndValidation() {
+    Reset();
+    LocalStorage::SetChangeNumber(kAccount, kApp, 5);
+    CHECK0(LocalMetadataStore::SaveRootTokens(kAccount, kApp, {"tokA"}));
+    PutMeta(CloudIntercept::kCNFilename, "5");
+    PutMeta(CloudIntercept::kRootTokenFilename, "tokA\ntokB\n");
+    PutMeta(CloudIntercept::kFileTokensFilename, "a.sav\ttokB\nb.sav\tbogus\n");
+
+    CHECK0(CloudStorage::SyncFromCloud(kAccount, kApp));
+    auto roots = LocalMetadataStore::LoadRootTokens(kAccount, kApp);
+    CHECK0(roots.size() == 2 && roots.count("tokB") == 1);
+    auto files = LocalMetadataStore::LoadFileTokens(kAccount, kApp);
+    CHECK0(files.size() == 1 && files["a.sav"] == "tokB");
+}
+
+// Legacy cn.dat: migrated to cn.cloudredirect during sync; the post-sync
+// state fetch then migrates legacy CN into state.cloudredirect.
+void TestSyncLegacyCNMigration() {
+    Reset();
+    LocalStorage::SetChangeNumber(kAccount, kApp, 3);
+    PutMeta(CloudIntercept::kLegacyCNFilename, "11");
+    g_provider->Put("4242/777/blobs/old.sav", "OLD");
+
+    CHECK0(CloudStorage::SyncFromCloud(kAccount, kApp));
+    CHECK0(ReadLocal(AppDir() / "old.sav") == "OLD");
+    CHECK0(LocalStorage::GetChangeNumber(kAccount, kApp) == 11);
+    CHECK0(g_provider->Has(MetaPath("state.cloudredirect")));
+    CHECK0(!g_provider->Has(MetaPath(CloudIntercept::kLegacyCNFilename)));
+    CHECK0(!g_provider->Has(MetaPath(CloudIntercept::kCNFilename)));
+}
+
+// Provider looks brand-new (complete empty listing, no metadata) while the
+// local CN is ahead: local blobs and token metadata are re-seeded upstream.
+void TestSyncGapRepairReuploads() {
+    Reset();
+    LocalStorage::SetChangeNumber(kAccount, kApp, 4);
+    CHECK0(PlantLocal("a.sav", "A"));
+    CHECK0(LocalMetadataStore::SaveRootTokens(kAccount, kApp, {"tokA"}));
+
+    CHECK0(!CloudStorage::SyncFromCloud(kAccount, kApp));
+    Drain();
+    CHECK0(g_provider->Has(CasPath("a.sav", "A")));
+    auto seededTokens = g_provider->Get(MetaPath(CloudIntercept::kRootTokenFilename));
+    std::string seededStr(seededTokens.begin(), seededTokens.end());
+    CHECK0(seededStr.find("tokA") != std::string::npos);
+}
+
+// SyncAll discovers apps from the provider listing and syncs each.
+void TestSyncAllDiscoversApps() {
+    Reset();
+    PutMeta(CloudIntercept::kCNFilename, "5");
+    g_provider->Put("4242/777/blobs/old.sav", "OLD");
+    g_provider->Put("4242/888/cn.cloudredirect", "5");
+    g_provider->Put("4242/888/blobs/x.sav", "X");
+
+    auto synced = CloudStorage::SyncAllFromCloud(kAccount);
+    bool saw777 = false, saw888 = false;
+    for (uint32_t id : synced) {
+        if (id == kApp) saw777 = true;
+        if (id == 888) saw888 = true;
+    }
+    CHECK0(saw777 && saw888);
+    CHECK0(ReadLocal(AppDir() / "old.sav") == "OLD");
+    CHECK0(ReadLocal(g_root / "storage" / "4242" / "888" / "x.sav") == "X");
+}
+
+// ---------------------------------------------------------------------------
+// VerifyAndHealManifestForPublish
+// ---------------------------------------------------------------------------
+
+void TestVerifyHealGuardClauses() {
+    Reset();
+    CloudStorage::CloudAppState empty;
+    CHECK0(CloudStorage::VerifyAndHealManifestForPublish(kAccount, kApp, empty));
+
+    g_provider->authenticated = false;
+    CloudStorage::CloudAppState st;
+    CloudStorage::FileEntry fe;
+    fe.sha = FileUtil::SHA1("A", 1);
+    st.files["a.sav"] = fe;
+    CHECK0(CloudStorage::VerifyAndHealManifestForPublish(kAccount, kApp, st));
+    CHECK0(st.files.size() == 1); // untouched when unauthenticated
+}
+
+void TestVerifyHealUploadsMissingLocal() {
+    Reset();
+    CHECK0(PlantLocal("a.sav", "A"));
+    CloudStorage::CloudAppState st;
+    CloudStorage::FileEntry fe;
+    fe.sha = FileUtil::SHA1("A", 1);
+    st.files["a.sav"] = fe;
+    CHECK0(CloudStorage::VerifyAndHealManifestForPublish(kAccount, kApp, st));
+    CHECK0(st.files.size() == 1);
+    CHECK0(g_provider->Has(CasPath("a.sav", "A")));
+}
+
+void TestVerifyHealDropsPhantomAndDiverged() {
+    Reset();
+    CloudStorage::CloudAppState st;
+    CloudStorage::FileEntry fe;
+    fe.sha = FileUtil::SHA1("G", 1);
+    st.files["ghost.sav"] = fe;
+    CloudStorage::FileEntry fe2;
+    fe2.sha = FileUtil::SHA1("A", 1);
+    st.files["a.sav"] = fe2;
+    CHECK0(PlantLocal("a.sav", "DIFFERENT"));
+    CHECK0(CloudStorage::VerifyAndHealManifestForPublish(kAccount, kApp, st));
+    CHECK0(st.files.empty());
+    CHECK0(!g_provider->Has(CasPath("a.sav", "A")));
+}
+
+void TestVerifyHealListingUnavailable() {
+    Reset();
+    g_provider->listFails = true;
+    CloudStorage::CloudAppState st;
+    CloudStorage::FileEntry fe;
+    fe.sha = FileUtil::SHA1("A", 1);
+    st.files["a.sav"] = fe;
+    CHECK0(!CloudStorage::VerifyAndHealManifestForPublish(kAccount, kApp, st));
+    CHECK0(st.files.size() == 1);
+}
+
+void TestVerifyHealPresentInCloud() {
+    Reset();
+    g_provider->Put(CasPath("a.sav", "A"), "A");
+    CloudStorage::CloudAppState st;
+    CloudStorage::FileEntry fe;
+    fe.sha = FileUtil::SHA1("A", 1);
+    st.files["a.sav"] = fe;
+    CHECK0(CloudStorage::VerifyAndHealManifestForPublish(kAccount, kApp, st));
+    CHECK0(st.files.size() == 1);
+    CHECK0(g_provider->Count() == 1);
+}
+
+// ---------------------------------------------------------------------------
+// PromoteStagedBatchForCommit
+// ---------------------------------------------------------------------------
+
+void TestPromoteStagedBatch() {
+    Reset();
+    CHECK0(CloudStorage::StoreBlobStaged(kAccount, kApp, 9, "a.sav",
+                                         (const uint8_t*)"A", 1));
+    Drain();
+    CHECK0(!g_provider->Has(CasPath("a.sav", "A"))); // staged only, not uploaded
+
+    CHECK0(CloudStorage::PromoteStagedBatchForCommit(kAccount, kApp, 9, {"a.sav"}, {}));
+    CHECK0(g_provider->Has(CasPath("a.sav", "A")));
+
+    // Deletes are deferred to GC: the CAS blob stays in the provider.
+    CHECK0(CloudStorage::PromoteStagedBatchForCommit(kAccount, kApp, 9, {}, {"a.sav"}));
+    CHECK0(g_provider->Has(CasPath("a.sav", "A")));
+}
+
+void TestPromoteStagedBatchFailures() {
+    Reset();
+    CHECK0(!CloudStorage::PromoteStagedBatchForCommit(kAccount, kApp, 9, {"nope.sav"}, {}));
+    PlantLocal(CloudIntercept::kCNFilename, "{}");
+    CHECK0(!CloudStorage::PromoteStagedBatchForCommit(kAccount, kApp, 9,
+                                                      {CloudIntercept::kCNFilename}, {}));
+
+    CHECK0(CloudStorage::StoreBlobStaged(kAccount, kApp, 9, "a.sav",
+                                         (const uint8_t*)"A", 1));
+    g_provider->uploadFailsLeft = 1;
+    CHECK0(!CloudStorage::PromoteStagedBatchForCommit(kAccount, kApp, 9, {"a.sav"}, {}));
+    CHECK0(!g_provider->Has(CasPath("a.sav", "A")));
+}
+
+// ---------------------------------------------------------------------------
+// FetchCloudMetadataStatus + staged batch listing/removal
+// ---------------------------------------------------------------------------
+
+void TestFetchCloudMetadataStatus() {
+    Reset();
+    std::vector<uint8_t> data;
+    CHECK0(CloudStorage::FetchCloudMetadataStatus(kAccount, kApp,
+                 CloudIntercept::kRootTokenFilename, data) ==
+           CloudStorage::MetadataFetch::Missing);
+
+    Reset();
+    PutMeta(CloudIntercept::kRootTokenFilename, "tok\n");
+    CHECK0(CloudStorage::FetchCloudMetadataStatus(kAccount, kApp,
+                 CloudIntercept::kRootTokenFilename, data) ==
+           CloudStorage::MetadataFetch::Ok);
+    CHECK0(std::string(data.begin(), data.end()) == "tok\n");
+
+    Reset();
+    PutMeta(CloudIntercept::kRootTokenFilename, "tok\n");
+    g_provider->failDownloads.insert(MetaPath(CloudIntercept::kRootTokenFilename));
+    CHECK0(CloudStorage::FetchCloudMetadataStatus(kAccount, kApp,
+                 CloudIntercept::kRootTokenFilename, data) ==
+           CloudStorage::MetadataFetch::Error);
+}
+
+void TestStagedBatchListingAndRemoval() {
+    Reset();
+    g_provider->Put("4242/777/staging/9/blobs/a.sav", "A");
+    g_provider->Put("4242/777/staging/9/blobs/c.sav", "C");
+    g_provider->Put("4242/777/staging/10/blobs/b.sav", "B");
+
+    auto ids = CloudStorage::ListStagedBatchIds(kAccount, kApp);
+    CHECK0(ids.size() == 2 && ids[0] == 9 && ids[1] == 10);
+
+    CHECK0(CloudStorage::RemoveStagedBatch(kAccount, kApp, 9));
+    CHECK0(!g_provider->Has("4242/777/staging/9/blobs/a.sav"));
+    CHECK0(g_provider->Has("4242/777/staging/10/blobs/b.sav"));
+
+    Reset();
+    g_provider->listFails = true;
+    CHECK0(!CloudStorage::RemoveStagedBatch(kAccount, kApp, 9));
+    CHECK0(CloudStorage::ListStagedBatchIds(kAccount, kApp).empty());
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -407,6 +811,25 @@ int main(int argc, char** argv) {
     run("HasLocalBlobAndCheckExists", TestHasLocalBlobAndCheckExists);
     run("DeleteBlobRejectsBadNames", TestDeleteBlobRejectsBadNames);
     run("RetrieveBlobLocalOnly", TestRetrieveBlobLocalOnly);
+    run("SyncFreshPull", TestSyncFreshPull);
+    run("SyncFreshPullThenNewerUpdate", TestSyncFreshPullThenNewerUpdate);
+    run("SyncAlreadyCurrentSkipsBlobs", TestSyncAlreadyCurrentSkipsBlobs);
+    run("SyncCloudNewerPromotesWithConflictCopy", TestSyncCloudNewerPromotesWithConflictCopy);
+    run("SyncBlobFailureRollsBack", TestSyncBlobFailureRollsBack);
+    run("SyncListingFailureRollsBack", TestSyncListingFailureRollsBack);
+    run("SyncTokenMergeAndValidation", TestSyncTokenMergeAndValidation);
+    run("SyncLegacyCNMigration", TestSyncLegacyCNMigration);
+    run("SyncGapRepairReuploads", TestSyncGapRepairReuploads);
+    run("SyncAllDiscoversApps", TestSyncAllDiscoversApps);
+    run("VerifyHealGuardClauses", TestVerifyHealGuardClauses);
+    run("VerifyHealUploadsMissingLocal", TestVerifyHealUploadsMissingLocal);
+    run("VerifyHealDropsPhantomAndDiverged", TestVerifyHealDropsPhantomAndDiverged);
+    run("VerifyHealListingUnavailable", TestVerifyHealListingUnavailable);
+    run("VerifyHealPresentInCloud", TestVerifyHealPresentInCloud);
+    run("PromoteStagedBatch", TestPromoteStagedBatch);
+    run("PromoteStagedBatchFailures", TestPromoteStagedBatchFailures);
+    run("FetchCloudMetadataStatus", TestFetchCloudMetadataStatus);
+    run("StagedBatchListingAndRemoval", TestStagedBatchListingAndRemoval);
 
     CloudStorage::Shutdown();
     std::error_code ec;

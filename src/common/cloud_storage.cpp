@@ -2115,6 +2115,19 @@ static bool SweepShouldYield(bool isSweep, const char* context) {
     return WaitForForegroundSyncIdle(context);
 }
 
+// Strip CAS SHA leaf: "subdir/file.sav/a1b2c3..." -> "subdir/file.sav".
+// The local cache is filename-addressed; keeping the leaf would write blobs
+// into a directory named after the file.
+static std::string StripCasShaLeafName(std::string name) {
+    size_t lastSlash = name.rfind('/');
+    if (lastSlash == std::string::npos || lastSlash == 0) return name;
+    std::string leaf = name.substr(lastSlash + 1);
+    if (leaf.size() == 40 &&
+        leaf.find_first_not_of("0123456789abcdef") == std::string::npos)
+        return name.substr(0, lastSlash);
+    return name;
+}
+
 static bool SyncFromCloudInner(uint32_t accountId, uint32_t appId, bool isSweep) {
     if (!g_provider || !g_provider->IsAuthenticated()) return false;
     // appId=0 is the account-scope sentinel; per-app reconcile must not run on it.
@@ -2502,7 +2515,8 @@ static bool SyncFromCloudInner(uint32_t accountId, uint32_t appId, bool isSweep)
             leaf.find_first_not_of("0123456789abcdef") == std::string::npos) {
             cloudBlobSHAs.insert(leaf);
         } else {
-            std::string canonicalName = CanonicalizeInternalMetadataName(leaf);
+            std::string canonicalName =
+                StripCasShaLeafName(CanonicalizeInternalMetadataName(leaf));
             if (CloudIntercept::IsReservedBlobFilename(canonicalName)) continue;
             cloudBlobNames.insert(canonicalName);
         }
@@ -2579,20 +2593,29 @@ static bool SyncFromCloudInner(uint32_t accountId, uint32_t appId, bool isSweep)
                 });
             }
         } else {
-            // Legacy: listing-driven, filename-addressed blobs.
+            // Legacy: listing-driven, filename-addressed blobs. CAS blobs
+            // (filename/sha) resolve by stripping the SHA leaf; when several
+            // versions exist, keep the newest by modifiedTime.
+            std::unordered_map<std::string, DownloadItem> bestByName;
+            std::unordered_map<std::string, uint64_t> bestMtime;
             for (auto& fi : cloudBlobs) {
                 auto blobsPos = fi.path.find("/blobs/");
                 if (blobsPos == std::string::npos) continue;
                 std::string leaf = fi.path.substr(blobsPos + 7);
-                // Skip CAS SHA blobs (no manifest to resolve them).
+                // Skip SHA-only CAS blobs (no manifest to resolve them).
                 if (leaf.size() == 40 &&
                     leaf.find_first_not_of("0123456789abcdef") == std::string::npos) {
                     continue;
                 }
-                std::string filename = CanonicalizeInternalMetadataName(leaf);
+                std::string filename =
+                    StripCasShaLeafName(CanonicalizeInternalMetadataName(leaf));
                 if (CloudIntercept::IsReservedBlobFilename(filename)) continue;
-                downloadItems.push_back({ filename, fi.path });
+                auto mit = bestMtime.find(filename);
+                if (mit != bestMtime.end() && fi.modifiedTime <= mit->second) continue;
+                bestByName[filename] = { filename, fi.path };
+                bestMtime[filename] = fi.modifiedTime;
             }
+            for (auto& [name, item] : bestByName) downloadItems.push_back(std::move(item));
         }
 
         // Parallel download: 8 workers (mirrors RestoreBlobs bootstrap concurrency).

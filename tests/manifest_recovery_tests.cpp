@@ -415,7 +415,7 @@ void TestLegacyMigrationFromBlobListing() {
     CHECK0(sit != r.state.files.end());
     if (sit != r.state.files.end()) {
         CHECK0(sit->second.size == 4 && sit->second.timestamp == 555);
-        CHECK0(sit->second.sha.empty()); // listing rebuild has no SHA
+        CHECK0(sit->second.sha == ShaOf("DATA")); // CAS leaf SHA recorded in rebuild
     }
     auto oit = r.state.files.find("old.sav");
     CHECK0(oit != r.state.files.end() && oit->second.size == 4);
