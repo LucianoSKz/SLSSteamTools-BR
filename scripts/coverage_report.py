@@ -23,6 +23,9 @@ def collect(build_dir):
     found = {}
     idx = 0
     for gcda in glob.glob(os.path.join(build_dir, "**/*.gcda"), recursive=True):
+        # Absolute paths: the symlinks below live in gcov-out/<i>/, so relative
+        # targets would dangle when build_dir itself is relative.
+        gcda = os.path.abspath(gcda)
         base = os.path.basename(gcda)[:-5]
         gcno = gcda[:-5] + ".gcno"
         if not os.path.exists(gcno):
