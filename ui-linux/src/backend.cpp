@@ -32,6 +32,8 @@ static bool s3CredentialsValid(const QString &path);
 
 static const char* GDRIVE_CLIENT_ID = "1072944905499-vm2v2i5dvn0a0d2o4ca36i1vge8cvbn0.apps.googleusercontent.com";
 static const char* GDRIVE_CLIENT_SECRET = "v6V3fKV_zWU7iw1DrpO1rknX";
+// Client público do rclone (Azure AD), não um segredo desta UI: a cota e o
+// consentimento são do app de terceiros e podem ser bloqueados pelo provedor.
 static const char* ONEDRIVE_CLIENT_ID = "b15665d9-eda6-4092-8539-0eec376afd59";
 static const char* ONEDRIVE_CLIENT_SECRET = "qtyfaBBYA403=unZUP40~_#";
 

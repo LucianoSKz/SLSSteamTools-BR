@@ -198,56 +198,31 @@ static bool IsConnectionFromSteam(int clientFd) {
         return false;
     }
     
-    // Find which PID owns this socket inode
-    pid_t myPid = getpid();
+    // The hook owns both ends, so the peer socket must live in our own fd
+    // table. Scanning /proc/self/fd is enough and stays cheap: walking every
+    // PID in /proc cost one full process scan per blob request.
     char inodeTarget[64];
     snprintf(inodeTarget, sizeof(inodeTarget), "socket:[%lu]", socketInode);
-    
-    DIR* procDir = opendir("/proc");
-    if (!procDir) return false;
-    
-    pid_t ownerPid = 0;
-    struct dirent* procEntry;
-    while ((procEntry = readdir(procDir)) != nullptr) {
-        char* endptr;
-        long pid = strtol(procEntry->d_name, &endptr, 10);
-        if (*endptr != '\0' || pid <= 0) continue;
-        
-        char fdPath[64];
-        snprintf(fdPath, sizeof(fdPath), "/proc/%ld/fd", pid);
-        DIR* fdDir = opendir(fdPath);
-        if (!fdDir) continue;
-        
-        struct dirent* fdEntry;
-        while ((fdEntry = readdir(fdDir)) != nullptr) {
-            char linkPath[512];
-            char linkTarget[128];
-            snprintf(linkPath, sizeof(linkPath), "/proc/%ld/fd/%s", pid, fdEntry->d_name);
-            ssize_t len = readlink(linkPath, linkTarget, sizeof(linkTarget) - 1);
-            if (len > 0) {
-                linkTarget[len] = '\0';
-                if (strcmp(linkTarget, inodeTarget) == 0) {
-                    ownerPid = static_cast<pid_t>(pid);
-                    break;
-                }
-            }
+    DIR* fdDir = opendir("/proc/self/fd");
+    if (!fdDir) return false;
+    bool owned = false;
+    struct dirent* fdEntry;
+    while (!owned && (fdEntry = readdir(fdDir)) != nullptr) {
+        char linkPath[512];
+        char linkTarget[128];
+        snprintf(linkPath, sizeof(linkPath), "/proc/self/fd/%s", fdEntry->d_name);
+        ssize_t len = readlink(linkPath, linkTarget, sizeof(linkTarget) - 1);
+        if (len > 0) {
+            linkTarget[len] = '\0';
+            owned = (strcmp(linkTarget, inodeTarget) == 0);
         }
-        closedir(fdDir);
-        if (ownerPid != 0) break;
     }
-    closedir(procDir);
-    
-    if (ownerPid == 0) {
-        LOG("[HttpServer] PID check: owner not found for inode %lu", socketInode);
+    closedir(fdDir);
+    if (!owned) {
+        LOG("[HttpServer] BLOCKED connection from port %u (socket not owned by this process)", peerPort);
         return false;
     }
-    
-    if (ownerPid != myPid) {
-        LOG("[HttpServer] BLOCKED connection from PID %d (expected %d) on port %u",
-            ownerPid, myPid, peerPort);
-        return false;
-    }
-    
+
     return true;
 }
 

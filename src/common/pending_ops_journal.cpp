@@ -265,6 +265,8 @@ void RecordUploadBatchEnd(uint32_t accountId, uint32_t appId) {
     std::optional<Entry> currentSession;
     auto entries = LoadEntriesUnlocked(accountId, appId, &currentSession);
     RemoveOperation(entries, Operation::UploadInProgress);
+    // Um batch concluido tambem limpa o UploadPending, senao o marcador fica preso.
+    RemoveOperation(entries, Operation::UploadPending);
     SaveStateUnlocked(accountId, appId, entries, currentSession);
 }
 
@@ -354,6 +356,16 @@ std::optional<Entry> LoadCurrentSession(uint32_t accountId, uint32_t appId) {
     std::optional<Entry> currentSession;
     LoadEntriesUnlocked(accountId, appId, &currentSession);
     return currentSession;
+}
+
+bool HasInterruptedUpload(uint32_t accountId, uint32_t appId) {
+    std::lock_guard<std::mutex> lock(g_mutex);
+    auto entries = LoadEntriesUnlocked(accountId, appId);
+    for (const auto& entry : entries) {
+        if (entry.operation == Operation::UploadPending ||
+            entry.operation == Operation::UploadInProgress) return true;
+    }
+    return false;
 }
 
 bool HasPendingUpload(uint32_t accountId, uint32_t appId) {

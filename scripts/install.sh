@@ -161,8 +161,9 @@ steam_dir = pathlib.Path(sys.argv[1])
 
 def patch(path, subs):
     try:
-        text = path.read_text(errors='ignore')
-    except OSError:
+        text = path.read_bytes().decode('utf-8')
+    except (OSError, UnicodeDecodeError):
+        # bytes fora do UTF-8 seriam descartados ao regravar o arquivo
         return False
     novo = text
     for pat, repl in subs:
@@ -199,8 +200,8 @@ for lc in sorted((steam_dir / 'userdata').glob('*/config/localconfig.vdf')):
     # PersonaStateDesired ausente = Steam acorda Offline; inserir ao lado do
     # FriendStoreLocalPrefs/PersonaName, com a mesma indentacao.
     try:
-        lines = lc.read_text(errors='ignore').splitlines()
-    except OSError:
+        lines = lc.read_bytes().decode('utf-8').splitlines()
+    except (OSError, UnicodeDecodeError):
         lines = []
     if lines and not any('PersonaStateDesired' in l for l in lines):
         for idx, line in enumerate(lines):
@@ -240,10 +241,10 @@ ajustar_sls_config() {
 main() {
     printf '%b\n' "${c_bold}CloudRedirect pt-BR${c_reset}"
     checar_requisitos
+    exigir_cliente_64
     rodar_slssteam
     ajustar_sls_config
     forcar_online
-    exigir_cliente_64
     instalar_cr
 
     printf "\n"

@@ -132,6 +132,11 @@ main() {
     asset="$SLS_REPO_URL/releases/download/$tag/SLSsteam-$arch-Any-release.7z"
     info "SLSsteam $tag ($arch)"
     baixar "$asset" "$TMP/sls.7z"
+    local sha
+    sha="$(sha256sum "$TMP/sls.7z" | awk '{print $1}')" || die "falta sha256sum"
+    if [ -n "${SLS_SHA256:-}" ] && [ "$sha" != "$SLS_SHA256" ]; then
+        die "sha256 do SLSsteam nao confere (obtido $sha, esperado $SLS_SHA256)"
+    fi
     "$sete" x -y -o"$TMP/sls" "$TMP/sls.7z" >/dev/null || die "falha ao extrair $asset"
     [ -f "$TMP/sls/bin/SLSsteam.so" ] || die "release sem bin/SLSsteam.so"
 
@@ -139,6 +144,7 @@ main() {
     install -m 755 "$TMP/sls/bin/SLSsteam.so" "$SLS_DIR/SLSsteam.so"
     [ -d "$TMP/sls/tools" ] && cp -a "$TMP/sls/tools/." "$SLS_DIR/tools/"
     printf '%s\n' "$tag" > "$SLS_DIR/version"
+    printf '%s\n' "$sha" > "$SLS_DIR/version.sha256"
     ok "SLSsteam.so instalado em $SLS_DIR"
 
     if [ -f "$SLS_CFG_DIR/config.yaml" ]; then

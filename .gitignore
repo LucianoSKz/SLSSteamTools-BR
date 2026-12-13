@@ -9,9 +9,6 @@ flatpak/repo/
 flatpak/cloud_redirect.so
 flatpak/cloud_redirect_cli
 build.ps1
-tests/*
-!tests/pending_ops_journal_tests.cpp
-src/testutil/
 docs/
 tools/
 flatpak/release.sh

@@ -55,6 +55,8 @@ static QString effectiveGDriveScope(const QString& /*tokenPath*/)
 }
 
 // OneDrive (using rclone's public client ID)
+// Client público do rclone (Azure AD), não um segredo desta UI: a cota e o
+// consentimento são do app de terceiros e podem ser bloqueados pelo provedor.
 static const char* ONEDRIVE_CLIENT_ID = "b15665d9-eda6-4092-8539-0eec376afd59";
 static const char* ONEDRIVE_CLIENT_SECRET = "qtyfaBBYA403=unZUP40~_#";
 static const char* ONEDRIVE_TOKEN_URL = "https://login.microsoftonline.com/common/oauth2/v2.0/token";
