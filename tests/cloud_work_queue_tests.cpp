@@ -7,6 +7,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <condition_variable>
 #include <mutex>
 #include <string>
 #include <thread>
@@ -31,6 +32,12 @@ struct FakeProvider : ICloudProvider {
     std::atomic<int> removeFailsLeft{0};
     std::atomic<int> existsErrorsLeft{0};
     bool existsAlways = false;
+    // Deterministic gate: when armed, Upload blocks until released (lets tests
+    // enqueue more work while the single worker is busy).
+    std::condition_variable gateCv;
+    bool gateArmed = false;
+    bool gateOpen = false;
+    int gateEntered = 0;
 
     const char* Name() const override { return "fake"; }
     bool Init(const std::string&) override { return true; }
@@ -38,6 +45,14 @@ struct FakeProvider : ICloudProvider {
     bool IsAuthenticated() const override { return true; }
     bool Upload(const std::string& path, const uint8_t* data, size_t len) override {
         ++uploads;
+        {
+            std::unique_lock<std::mutex> lk(mu);
+            if (gateArmed) {
+                ++gateEntered;
+                gateCv.notify_all();
+                gateCv.wait(lk, [&] { return gateOpen; });
+            }
+        }
         if (uploadFailsLeft.load() > 0) { --uploadFailsLeft; return false; }
         std::lock_guard<std::mutex> lk(mu);
         store[path] = std::vector<uint8_t>(data, data + len);
@@ -199,6 +214,64 @@ void TestDedupIdenticalUpload() {
     CHECK0(g_provider.uploads.load() == uploadsBefore);
 }
 
+
+void TestQueuedUploadReplacedByNewer() {
+    InitQueue();
+    const std::string blocker = "4242/777/saves/blocker.sav";
+    const std::string p = "4242/777/saves/repl.sav";
+    // Occupy the single worker with a gated upload.
+    {
+        std::lock_guard<std::mutex> lk(g_provider.mu);
+        g_provider.gateArmed = true; g_provider.gateOpen = false; g_provider.gateEntered = 0;
+    }
+    CloudWorkQueue::EnqueueWork(Upload(blocker, "b"));
+    {   // wait until the worker is inside Upload
+        std::unique_lock<std::mutex> lk(g_provider.mu);
+        bool entered = g_provider.gateCv.wait_for(lk, std::chrono::seconds(5),
+            [&] { return g_provider.gateEntered >= 1; });
+        CHECK0(entered);
+    }
+    int uploadsBefore = g_provider.uploads.load();
+    CloudWorkQueue::EnqueueWork(Upload(p, "v1"));
+    CloudWorkQueue::EnqueueWork(Upload(p, "v22"));  // replaces queued v1
+    { std::lock_guard<std::mutex> lk(g_provider.mu); g_provider.gateOpen = true; g_provider.gateCv.notify_all(); }
+    CHECK0(WaitDrained("4242/777/"));
+    CloudWorkQueue::DrainQueue();
+    // Only the newer payload reached the provider; exactly one upload for p.
+    CHECK0(g_provider.Get(p) == std::vector<uint8_t>({'v','2','2'}));
+    CHECK0(g_provider.uploads.load() - uploadsBefore == 1);
+    { std::lock_guard<std::mutex> lk(g_provider.mu); g_provider.gateArmed = false; }
+}
+
+void TestDeleteBarrierPreventsIdenticalDedup() {
+    InitQueue();
+    const std::string p = "4242/777/saves/barrier.sav";
+    CloudWorkQueue::EnqueueWork(Upload(p, "same"));
+    CloudWorkQueue::DrainQueue();
+    int uploadsBefore = g_provider.uploads.load();
+    // Delete clears the recent fingerprint, so the identical re-upload is
+    // NOT deduped even though the bytes match the last upload.
+    CloudWorkQueue::EnqueueWork(Delete(p));
+    CloudWorkQueue::EnqueueWork(Upload(p, "same"));
+    CHECK0(WaitDrained("4242/777/"));
+    CloudWorkQueue::DrainQueue();
+    CHECK0(g_provider.uploads.load() - uploadsBefore == 1);
+    CHECK0(g_provider.Get(p) == std::vector<uint8_t>({'s','a','m','e'}));
+}
+
+void TestBestEffortDoesNotBlockAppDrain() {
+    InitQueue();
+    const std::string p = "4242/777/saves/besteffort.sav";
+    g_provider.uploadFailsLeft = 100;
+    auto item = Upload(p, "x");
+    item.bestEffort = true;
+    CloudWorkQueue::EnqueueWork(item);
+    CHECK0(WaitDrained("4242/777/"));
+    // bestEffort failure does not poison the app's drain result.
+    CHECK0(CloudWorkQueue::DrainQueueForApp(4242, 777));
+    g_provider.uploadFailsLeft = 0;
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -210,6 +283,9 @@ int main(int argc, char** argv) {
     if (run("TestUploadExhaustsRetries")) TestUploadExhaustsRetries();
     if (run("TestDeleteRetrySucceeds")) TestDeleteRetrySucceeds();
     if (run("TestDedupIdenticalUpload")) TestDedupIdenticalUpload();
+    if (run("TestQueuedUploadReplacedByNewer")) TestQueuedUploadReplacedByNewer();
+    if (run("TestDeleteBarrierPreventsIdenticalDedup")) TestDeleteBarrierPreventsIdenticalDedup();
+    if (run("TestBestEffortDoesNotBlockAppDrain")) TestBestEffortDoesNotBlockAppDrain();
     CloudWorkQueue::Shutdown();
     if (g_failures == 0) { std::printf("cloud_work_queue_tests: all tests passed\n"); return 0; }
     std::printf("cloud_work_queue_tests: %d failure(s)\n", g_failures);

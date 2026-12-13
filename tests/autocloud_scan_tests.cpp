@@ -220,6 +220,58 @@ void TestFileListScansDisk() {
     CHECK0(scan.ruleRootTokens.count("%GameInstall%") == 1);
 }
 
+
+void TestFileListRecursiveFindsNested() {
+    ResetTree();
+    PlantLibrary("", 777);
+    StrTab st;
+    auto blob = BuildAppInfo(777, "Test Game", {
+        RuleEntry(st, "GameInstall", "saves", "*.sav", true, {"linux"}),
+    }, st);
+    WriteFile(fs::path(Steam()) / "appcache" / "appinfo.vdf", blob);
+    fs::path gameDir = fs::path(Steam()) / "steamapps" / "common" / "TestGame";
+    WriteText(gameDir / "saves" / "top.sav", "top");
+    WriteText(gameDir / "saves" / "sub" / "deep.sav", "deep");
+    WriteText(gameDir / "saves" / "sub" / "deeper" / "x.sav", "x");
+    WriteText(gameDir / "saves" / "sub" / "note.txt", "no");
+    auto scan = AutoCloudScan::GetFileList(Steam(), 4242, 777);
+    CHECK(scan.files.size() == 3, "files=%zu expected 3 recursive", scan.files.size());
+    bool hasTop = false, hasDeep = false, hasX = false;
+    for (const auto& fe : scan.files) {
+        hasTop  |= fe.relativePath == "saves/top.sav";
+        hasDeep |= fe.relativePath == "saves/sub/deep.sav";
+        hasX    |= fe.relativePath == "saves/sub/deeper/x.sav";
+        CHECK0(fe.sha.size() == 20);
+    }
+    CHECK0(hasTop && hasDeep && hasX);
+    CHECK0(scan.complete && !scan.hasRootCollision);
+}
+
+void TestFileListRootCollisionAborts() {
+    ResetTree();
+    PlantLibrary("", 777);
+    // Two different roots whose cloud paths collide on saves/slot.sav:
+    // GameInstall/saves and WinAppDataLocal-rooted path "saves" both claim it.
+    // Linux remaps WinAppDataLocal to the XDG data dir, so plant there too.
+    StrTab st;
+    auto blob = BuildAppInfo(777, "Test Game", {
+        RuleEntry(st, "GameInstall", "saves", "*.sav", false, {"linux"}),
+        RuleEntry(st, "WinAppDataLocal", "saves", "*.sav", false, {"linux"}),
+    }, st);
+    WriteFile(fs::path(Steam()) / "appcache" / "appinfo.vdf", blob);
+    fs::path gameDir = fs::path(Steam()) / "steamapps" / "common" / "TestGame";
+    WriteText(gameDir / "saves" / "slot.sav", "game");
+    const char* home = std::getenv("HOME");
+    CHECK0(home && home[0]);
+    if (home && home[0]) {
+        WriteText(fs::path(home) / ".local" / "share" / "saves" / "slot.sav", "xdg");
+    }
+    auto scan = AutoCloudScan::GetFileList(Steam(), 4242, 777);
+    CHECK0(scan.hasRootCollision);
+    CHECK0(!scan.complete);
+    CHECK0(scan.files.empty());
+}
+
 void TestCorruptAppInfoDegrades() {
     ResetTree();
     PlantLibrary("", 777);
@@ -260,6 +312,8 @@ int main(int argc, char** argv) {
     if (run("TestNoAppInfoDegrades")) TestNoAppInfoDegrades();
     if (run("TestRulesParsedFromAppInfo")) TestRulesParsedFromAppInfo();
     if (run("TestFileListScansDisk")) TestFileListScansDisk();
+    if (run("TestFileListRecursiveFindsNested")) TestFileListRecursiveFindsNested();
+    if (run("TestFileListRootCollisionAborts")) TestFileListRootCollisionAborts();
     if (run("TestCorruptAppInfoDegrades")) TestCorruptAppInfoDegrades();
 
     std::error_code ec;
