@@ -130,22 +130,30 @@ static bool StatsSyncEnabled()     { return ReadConfigBool("stats_sync_enabled",
 // with dlopen so no new build/link dependency is introduced; if it is absent
 // we fall back to the old fork+notify-send path.
 namespace NotifyDbus {
-struct DBusConnection; struct DBusMessage; struct DBusError;
+struct DBusConnection; struct DBusMessage; struct DBusError; struct DBusMessageIter;
+// Buffers are oversized on purpose: DBusError/DBusMessageIter are opaque here,
+// and init/iter functions write their full sizeof into them.
+inline constexpr size_t kDbusErrBuf = 128;
+inline constexpr size_t kDbusIterBuf = 128;
 using ErrorInitFn = void (*)(DBusError*);
 using ErrorFreeFn = void (*)(DBusError*);
 using BusGetFn = DBusConnection* (*)(int, DBusError*);
 using MessageNewMethodCallFn = DBusMessage* (*)(const char*, const char*, const char*, const char*);
-using MessageAppendArgsFn = void (*)(DBusMessage*, int, ...);
+using IterInitAppendFn = void (*)(DBusMessage*, DBusMessageIter*);
+using IterAppendBasicFn = int (*)(DBusMessageIter*, int, const void*);
+using IterOpenContainerFn = int (*)(DBusMessageIter*, int, const char*, DBusMessageIter*);
+using IterCloseContainerFn = void (*)(DBusMessageIter*, DBusMessageIter*);
 using ConnectionSendWithReplyAndBlockFn = DBusMessage* (*)(DBusConnection*, DBusMessage*, int, DBusError*);
 using MessageUnrefFn = void (*)(DBusMessage*);
-using ConnectionCloseFn = void (*)(DBusConnection*);
 using ConnectionUnrefFn = void (*)(DBusConnection*);
 using ErrorIsSetFn = int (*)(const DBusError*);
 struct Api {
     ErrorInitFn init; ErrorFreeFn free; ErrorIsSetFn isSet;
-    BusGetFn busGet; MessageNewMethodCallFn newCall; MessageAppendArgsFn append;
+    BusGetFn busGet; MessageNewMethodCallFn newCall;
+    IterInitAppendFn iterInit; IterAppendBasicFn iterAppend;
+    IterOpenContainerFn iterOpen; IterCloseContainerFn iterClose;
     ConnectionSendWithReplyAndBlockFn send; MessageUnrefFn unrefMsg;
-    ConnectionCloseFn close; ConnectionUnrefFn unrefConn;
+    ConnectionUnrefFn unrefConn;
 };
 inline const Api* Load()
 {
@@ -161,13 +169,16 @@ inline const Api* Load()
     api.isSet = reinterpret_cast<ErrorIsSetFn>(sym("dbus_error_is_set"));
     api.busGet = reinterpret_cast<BusGetFn>(sym("dbus_bus_get"));
     api.newCall = reinterpret_cast<MessageNewMethodCallFn>(sym("dbus_message_new_method_call"));
-    api.append = reinterpret_cast<MessageAppendArgsFn>(sym("dbus_message_append_args"));
+    api.iterInit = reinterpret_cast<IterInitAppendFn>(sym("dbus_message_iter_init_append"));
+    api.iterAppend = reinterpret_cast<IterAppendBasicFn>(sym("dbus_message_iter_append_basic"));
+    api.iterOpen = reinterpret_cast<IterOpenContainerFn>(sym("dbus_message_iter_open_container"));
+    api.iterClose = reinterpret_cast<IterCloseContainerFn>(sym("dbus_message_iter_close_container"));
     api.send = reinterpret_cast<ConnectionSendWithReplyAndBlockFn>(sym("dbus_connection_send_with_reply_and_block"));
     api.unrefMsg = reinterpret_cast<MessageUnrefFn>(sym("dbus_message_unref"));
-    api.close = reinterpret_cast<ConnectionCloseFn>(sym("dbus_connection_close"));
     api.unrefConn = reinterpret_cast<ConnectionUnrefFn>(sym("dbus_connection_unref"));
     if (!api.init || !api.free || !api.isSet || !api.busGet || !api.newCall ||
-        !api.append || !api.send || !api.unrefMsg || !api.close || !api.unrefConn)
+        !api.iterInit || !api.iterAppend || !api.iterOpen || !api.iterClose ||
+        !api.send || !api.unrefMsg || !api.unrefConn)
         return nullptr;
     return &api;
 }
@@ -176,25 +187,54 @@ inline bool Send(const char* msg, bool critical)
     const Api* api = Load();
     if (!api) return false;
     // DBUS_BUS_SESSION = 0
-    alignas(8) char errBuf[sizeof(void*) * 8];
+    alignas(8) char errBuf[kDbusErrBuf];
     DBusError* err = reinterpret_cast<DBusError*>(errBuf);
     api->init(err);
     DBusConnection* conn = api->busGet(0, err);
     if (api->isSet(err) || !conn) { api->free(err); return false; }
+    // Shared session connection: unref only, NEVER dbus_connection_close.
+    auto releaseConn = [&] { api->unrefConn(conn); };
     DBusMessage* call = api->newCall("org.freedesktop.Notifications",
                                      "/org/freedesktop/Notifications",
                                      "org.freedesktop.Notifications", "Notify");
-    if (!call) { api->close(conn); api->unrefConn(conn); api->free(err); return false; }
-    // signature: susssasa{sv}i -- (app_name, replaces_id, app_icon, summary, body, [], {}, timeout)
-    api->append(call, 's', "SLSsteam+CloudRedirect", 'u', 0u, 's', "",
-                's', "SLSsteam+CloudRedirect", 's', msg, 'a', "s",
-                0, 'a', "{sv}", 0, 'i', critical ? 0 : 5000, '\0');
+    if (!call) { releaseConn(); api->free(err); return false; }
+
+    // signature: susssasa{sv}i -- (app_name, replaces_id, app_icon, summary, body,
+    // actions=[], hints={}, timeout). Append via iterator: basic types take
+    // POINTERS to the values (the variadic append_args form differs).
+    alignas(8) char iterBuf[kDbusIterBuf];
+    DBusMessageIter* it = reinterpret_cast<DBusMessageIter*>(iterBuf);
+    api->iterInit(call, it);
+    const char* appName = "SLSsteam+CloudRedirect";
+    uint32_t replacesId = 0;
+    const char* empty = "";
+    int32_t timeout = critical ? 0 : 5000;
+    bool appendOk = true;
+    appendOk = appendOk && api->iterAppend(it, 's', &appName);
+    appendOk = appendOk && api->iterAppend(it, 'u', &replacesId);
+    appendOk = appendOk && api->iterAppend(it, 's', &empty);
+    appendOk = appendOk && api->iterAppend(it, 's', &appName);
+    appendOk = appendOk && api->iterAppend(it, 's', &msg);
+    if (appendOk) {
+        alignas(8) char subBuf[kDbusIterBuf];
+        DBusMessageIter* sub = reinterpret_cast<DBusMessageIter*>(subBuf);
+        appendOk = api->iterOpen(it, 'a', "s", sub) != 0;
+        if (appendOk) api->iterClose(it, sub);
+    }
+    if (appendOk) {
+        alignas(8) char subBuf[kDbusIterBuf];
+        DBusMessageIter* sub = reinterpret_cast<DBusMessageIter*>(subBuf);
+        appendOk = api->iterOpen(it, 'a', "{sv}", sub) != 0;
+        if (appendOk) api->iterClose(it, sub);
+    }
+    appendOk = appendOk && api->iterAppend(it, 'i', &timeout);
+    if (!appendOk) { api->unrefMsg(call); releaseConn(); api->free(err); return false; }
+
     DBusMessage* reply = api->send(conn, call, 3000, err);
     bool ok = reply != nullptr && !api->isSet(err);
     if (reply) api->unrefMsg(reply);
     api->unrefMsg(call);
-    api->close(conn);
-    api->unrefConn(conn);
+    releaseConn();
     api->free(err);
     return ok;
 }
