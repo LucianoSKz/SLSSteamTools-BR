@@ -698,8 +698,13 @@ void SetWorkerThreadCount(int count) {
 }
 
 static void StopWorkers(std::chrono::steady_clock::time_point deadline) {
-    g_workerRunning = false;
-    g_queueCV.notify_all();
+    {
+        // Notify under the mutex: a worker that wakes after Init re-arms
+        // g_workerRunning would otherwise miss the stop and never exit.
+        std::lock_guard<std::mutex> lock(g_queueMutex);
+        g_workerRunning = false;
+        g_queueCV.notify_all();
+    }
 
     while (g_activeWorkers.load(std::memory_order_acquire) > 0 &&
            std::chrono::steady_clock::now() < deadline) {
