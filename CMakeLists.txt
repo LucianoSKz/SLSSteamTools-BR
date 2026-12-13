@@ -300,6 +300,16 @@ if(EXISTS ${CMAKE_SOURCE_DIR}/tests/sigv4_tests.cpp)
     add_test(NAME sigv4_tests COMMAND sigv4_tests)
 endif()
 
+if(EXISTS ${CMAKE_SOURCE_DIR}/tests/batch_merge_tests.cpp)
+    add_executable(batch_merge_tests
+        tests/batch_merge_tests.cpp
+        src/common/batch_merge.cpp
+        src/common/cloud_paths.cpp
+    )
+    target_include_directories(batch_merge_tests PRIVATE src/common)
+    add_test(NAME batch_merge_tests COMMAND batch_merge_tests)
+endif()
+
 if(EXISTS ${CMAKE_SOURCE_DIR}/tests/cloud_rpc_utils_tests.cpp)
     add_executable(cloud_rpc_utils_tests
         tests/cloud_rpc_utils_tests.cpp
