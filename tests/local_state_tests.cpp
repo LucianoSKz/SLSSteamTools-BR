@@ -353,9 +353,13 @@ int main(int argc, char** argv) {
     const char* filter = argc > 1 ? argv[1] : nullptr;
     auto run = [&](const char* n) { return !filter || std::strstr(n, filter); };
 
-    char tmpl[] = "/tmp/opencode/localstateXXXXXX";
-    if (!mkdtemp(tmpl)) { std::printf("mkdtemp failed\n"); return 2; }
-    g_tmp = std::string(tmpl);
+    // Runner-portable temp dir (no /tmp/opencode convention off this machine).
+    std::filesystem::path base = std::filesystem::temp_directory_path() / "localstateXXXXXX";
+    std::string tmplStr = base.string();
+    std::vector<char> tmpl(tmplStr.begin(), tmplStr.end());
+    tmpl.push_back('\0');
+    if (!mkdtemp(tmpl.data())) { std::printf("mkdtemp failed\n"); return 2; }
+    g_tmp = std::string(tmpl.data());
 
     LocalStorage::Init(g_tmp + "/ls");
     CloudStorage::ManifestStore_Init(g_tmp + "/ms", nullptr);
