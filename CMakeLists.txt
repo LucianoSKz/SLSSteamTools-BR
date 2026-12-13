@@ -84,7 +84,6 @@ set(COMMON_SOURCES
     src/common/sha256_hmac.cpp
     src/common/autocloud_scan.cpp
     src/common/steam_kv_injector.cpp
-    src/common/parental_bypass.cpp
     src/common/metadata_sync.cpp
     src/common/stats_store.cpp
     src/common/stats_handlers.cpp
