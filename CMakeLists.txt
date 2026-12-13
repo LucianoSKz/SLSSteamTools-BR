@@ -57,6 +57,22 @@ set(CR_SO_VERSION "${CR_RELEASE_VERSION}+${GIT_SHA}")
 
 # ── Common sources (platform-agnostic) ──────────────────────────────────
 
+if(EXISTS ${CMAKE_SOURCE_DIR}/tests/manifest_recovery_tests.cpp)
+    add_executable(manifest_recovery_tests
+        tests/manifest_recovery_tests.cpp
+        src/common/app_state.cpp
+        src/common/manifest_store.cpp
+        src/common/local_storage.cpp
+        src/common/coop_yield.cpp
+        src/common/json.cpp
+        src/common/cloud_paths.cpp
+        src/platform/linux/platform_linux.cpp
+    )
+    target_include_directories(manifest_recovery_tests PRIVATE src/common src/platform/linux)
+    target_link_libraries(manifest_recovery_tests PRIVATE pthread dl)
+    add_test(NAME manifest_recovery_tests COMMAND manifest_recovery_tests)
+endif()
+
 set(COMMON_SOURCES
     src/common/protobuf.cpp
     src/common/json.cpp
