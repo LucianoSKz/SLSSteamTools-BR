@@ -327,6 +327,26 @@ if(EXISTS ${CMAKE_SOURCE_DIR}/tests/rpc_handlers_tests.cpp)
     add_test(NAME rpc_handlers_tests COMMAND rpc_handlers_tests)
 endif()
 
+if(EXISTS ${CMAKE_SOURCE_DIR}/tests/cloud_work_queue_tests.cpp)
+    add_executable(cloud_work_queue_tests
+        tests/cloud_work_queue_tests.cpp
+        src/common/cloud_work_queue.cpp
+    )
+    target_include_directories(cloud_work_queue_tests PRIVATE src/common src/platform/linux)
+    target_link_libraries(cloud_work_queue_tests PRIVATE pthread dl)
+    add_test(NAME cloud_work_queue_tests COMMAND cloud_work_queue_tests)
+endif()
+
+if(EXISTS ${CMAKE_SOURCE_DIR}/tests/remotecache_repair_tests.cpp)
+    add_executable(remotecache_repair_tests
+        tests/remotecache_repair_tests.cpp
+        src/common/remotecache_repair.cpp
+        src/common/vdf.cpp
+    )
+    target_include_directories(remotecache_repair_tests PRIVATE src/common)
+    add_test(NAME remotecache_repair_tests COMMAND remotecache_repair_tests)
+endif()
+
 if(EXISTS ${CMAKE_SOURCE_DIR}/tests/autocloud_scan_tests.cpp)
     add_executable(autocloud_scan_tests
         tests/autocloud_scan_tests.cpp
