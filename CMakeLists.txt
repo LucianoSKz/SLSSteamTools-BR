@@ -327,6 +327,19 @@ if(EXISTS ${CMAKE_SOURCE_DIR}/tests/rpc_handlers_tests.cpp)
     add_test(NAME rpc_handlers_tests COMMAND rpc_handlers_tests)
 endif()
 
+if(EXISTS ${CMAKE_SOURCE_DIR}/tests/autocloud_scan_tests.cpp)
+    add_executable(autocloud_scan_tests
+        tests/autocloud_scan_tests.cpp
+        src/common/autocloud_scan.cpp
+        src/common/cloud_paths.cpp
+        src/common/vdf.cpp
+        src/platform/linux/platform_linux.cpp
+    )
+    target_include_directories(autocloud_scan_tests PRIVATE src/common src/platform/linux)
+    target_link_libraries(autocloud_scan_tests PRIVATE pthread dl)
+    add_test(NAME autocloud_scan_tests COMMAND autocloud_scan_tests)
+endif()
+
 if(EXISTS ${CMAKE_SOURCE_DIR}/tests/local_state_tests.cpp)
     add_executable(local_state_tests
         tests/local_state_tests.cpp
