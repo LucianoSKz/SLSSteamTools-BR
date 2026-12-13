@@ -218,17 +218,20 @@ void NotifyAuthFailure(const std::string& providerName) {
 }
 
 // WorkItem/EnqueueWork/queue infra moved to cloud_work_queue.h/.cpp.
+static std::string LocalStoragePathFor(const std::string& localRoot,
+                                        uint32_t accountId, uint32_t appId);
 static std::string LocalStoragePath(uint32_t accountId, uint32_t appId);
 
-static std::string CreateLocalConflictCopy(uint32_t accountId, uint32_t appId,
+static std::string CreateLocalConflictCopy(const std::string& localRoot,
+                                           uint32_t accountId, uint32_t appId,
                                            const std::string& filename,
                                            const std::string& localPath) {
 #ifdef _WIN32
-    std::string conflictsRoot = g_localRoot + "conflicts\\";
+    std::string conflictsRoot = localRoot + "conflicts\\";
     std::string appConflictRoot = conflictsRoot + std::to_string(accountId) + "\\" +
         std::to_string(appId) + "\\";
 #else
-    std::string conflictsRoot = g_localRoot + "conflicts/";
+    std::string conflictsRoot = localRoot + "conflicts/";
     std::string appConflictRoot = conflictsRoot + std::to_string(accountId) + "/" +
         std::to_string(appId) + "/";
 #endif
@@ -257,15 +260,17 @@ static std::string CreateLocalConflictCopy(uint32_t accountId, uint32_t appId,
     return {};
 }
 
-static bool PreserveLocalConflictCopy(uint32_t accountId, uint32_t appId,
+static bool PreserveLocalConflictCopy(const std::string& localRoot,
+                                      uint32_t accountId, uint32_t appId,
                                       const std::string& filename,
                                       const std::string& localPath) {
-    return !CreateLocalConflictCopy(accountId, appId, filename, localPath).empty();
+    return !CreateLocalConflictCopy(localRoot, accountId, appId, filename, localPath).empty();
 }
 
-static void RemoveLocalBlobsNotInCloud(uint32_t accountId, uint32_t appId,
-                                       const std::unordered_set<std::string>& cloudBlobNames) {
-    std::string localBlobDir = LocalStoragePath(accountId, appId);
+void RemoveLocalBlobsNotInCloud(uint32_t accountId, uint32_t appId,
+                                const std::unordered_set<std::string>& cloudBlobNames,
+                                const std::string& localRoot) {
+    std::string localBlobDir = LocalStoragePathFor(localRoot, accountId, appId);
     std::error_code ec;
     auto localBlobDirPath = FileUtil::Utf8ToPath(localBlobDir);
     if (!std::filesystem::exists(localBlobDirPath, ec) || !std::filesystem::is_directory(localBlobDirPath, ec)) return;
@@ -300,7 +305,8 @@ static void RemoveLocalBlobsNotInCloud(uint32_t accountId, uint32_t appId,
                 // canonical cloud sibling (cloudBlobNames is canonicalized).
                 std::string canonRel = CanonicalizeInternalMetadataName(rel);
                 if (!skipReserved && !cloudBlobNames.count(canonRel) &&
-                    PreserveLocalConflictCopy(accountId, appId, rel, FileUtil::PathToUtf8(entry.path()))) {
+                    PreserveLocalConflictCopy(localRoot, accountId, appId, rel,
+                                              FileUtil::PathToUtf8(entry.path()))) {
                     std::filesystem::path parentPath = entry.path().parent_path();
                     std::error_code rmEc;
                     std::filesystem::remove(entry.path(), rmEc);
@@ -622,9 +628,14 @@ static void CleanupInternalBlobEntry(uint32_t accountId, uint32_t appId,
     EnqueueCloudDelete(blobInfo.path);
 }
 
-static std::string LocalStoragePath(uint32_t accountId, uint32_t appId) {
-    return g_localRoot + "storage" + kPathSepStr + std::to_string(accountId) + kPathSepStr +
+static std::string LocalStoragePathFor(const std::string& localRoot,
+                                        uint32_t accountId, uint32_t appId) {
+    return localRoot + "storage" + kPathSepStr + std::to_string(accountId) + kPathSepStr +
            std::to_string(appId) + kPathSepStr;
+}
+
+static std::string LocalStoragePath(uint32_t accountId, uint32_t appId) {
+    return LocalStoragePathFor(g_localRoot, accountId, appId);
 }
 
 static std::unordered_set<uint32_t> EnumerateLocalAppIds(uint32_t accountId) {
@@ -2731,7 +2742,7 @@ static bool SyncFromCloudInner(uint32_t accountId, uint32_t appId, bool isSweep)
                 }
                 std::string backupPath;
                 if (localExists) {
-                    backupPath = CreateLocalConflictCopy(accountId, appId, staged.filename, localBlobFile);
+                    backupPath = CreateLocalConflictCopy(g_localRoot, accountId, appId, staged.filename, localBlobFile);
                     if (backupPath.empty()) {
                         failed++;
                         break;
@@ -2779,7 +2790,7 @@ static bool SyncFromCloudInner(uint32_t accountId, uint32_t appId, bool isSweep)
         // Prune requires a verified-complete listing; a partial listing
         // would silently delete blobs that exist above the recursion cap.
         if (cloudHadNewerCN && cloudListSucceeded && cloudListComplete && !cloudBlobNames.empty()) {
-            RemoveLocalBlobsNotInCloud(accountId, appId, cloudBlobNames);
+            RemoveLocalBlobsNotInCloud(accountId, appId, cloudBlobNames, g_localRoot);
         } else if (cloudHadNewerCN && cloudListSucceeded && cloudListComplete && cloudBlobNames.empty()) {
             LOG("[CloudStorage] SyncFromCloud app %u: empty blob listing is not explicit enough to prune local blobs",
                 appId);

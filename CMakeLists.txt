@@ -356,6 +356,7 @@ if(EXISTS ${CMAKE_SOURCE_DIR}/tests/cloud_storage_staging_tests.cpp)
         tests/cloud_storage_staging_tests.cpp
         src/common/cloud_work_queue.cpp
         src/common/cloud_storage.cpp
+        src/common/cloud_paths.cpp
         src/common/provider_token_path.cpp
         src/common/local_storage.cpp
         src/common/local_metadata_store.cpp

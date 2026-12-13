@@ -55,6 +55,13 @@ bool PromoteStagedBatchForCommit(uint32_t accountId, uint32_t appId,
 bool VerifyAndHealManifestForPublish(uint32_t accountId, uint32_t appId,
                                      CloudAppState& state);
 
+// Deletes local cache blobs missing from a verified-complete cloud listing.
+// localRoot is explicit so this runs without Init() and its background workers.
+// Each stale blob is copied to <localRoot>/conflicts/ before deletion.
+void RemoveLocalBlobsNotInCloud(uint32_t accountId, uint32_t appId,
+                                const std::unordered_set<std::string>& cloudBlobNames,
+                                const std::string& localRoot);
+
 std::vector<uint64_t> ListStagedBatchIds(uint32_t accountId, uint32_t appId);
 bool RemoveStagedBatch(uint32_t accountId, uint32_t appId, uint64_t batchId);
 
