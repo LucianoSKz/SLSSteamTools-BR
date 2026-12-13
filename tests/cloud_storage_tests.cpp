@@ -1,5 +1,6 @@
 
 #include "cloud_storage.h"
+#include "http_server.h"
 #include "cloud_paths.h"
 #include "local_storage.h"
 #include "file_util.h"
@@ -12,6 +13,14 @@
 #include <filesystem>
 #include <fstream>
 #include <mutex>
+#include <arpa/inet.h>
+#include <netinet/in.h>
+#include <sys/socket.h>
+#include <sys/wait.h>
+#include <unistd.h>
+#include <csignal>
+#include <cerrno>
+#include <chrono>
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -164,6 +173,8 @@ std::filesystem::path ConflictCopyOf(const std::string& name) {
 }
 
 void Reset() {
+    HttpServer::Stop();
+    HttpServer::SetMaxUploadMB(256);
     CloudStorage::Shutdown();
     std::error_code ec;
     std::filesystem::remove_all(g_root, ec);
@@ -175,6 +186,7 @@ void Reset() {
     auto fake = std::make_unique<FakeProvider>();
     g_provider = fake.get();
     CloudStorage::Init(g_root.string() + "/", std::move(fake));
+    HttpServer::Start((g_root / "storage").string(), kAccount);
 }
 
 void Drain() { CloudWorkQueue::DrainQueue(); }
@@ -785,9 +797,230 @@ void TestStagedBatchListingAndRemoval() {
     CHECK0(CloudStorage::ListStagedBatchIds(kAccount, kApp).empty());
 }
 
+// ---------------------------------------------------------------------------
+// HttpServer (loopback blob server; same-process client passes the /proc
+// ownership check by construction)
+// ---------------------------------------------------------------------------
+
+struct HttpTestResp {
+    int status = 0;
+    std::string body;
+};
+
+bool SendAllFd(int fd, const std::string& data) {
+    size_t off = 0;
+    while (off < data.size()) {
+        ssize_t n = ::send(fd, data.data() + off, data.size() - off, MSG_NOSIGNAL);
+        if (n <= 0) return false;
+        off += (size_t)n;
+    }
+    return true;
+}
+
+HttpTestResp HttpRaw(const std::string& rawRequest) {
+    HttpTestResp resp;
+    int fd = ::socket(AF_INET, SOCK_STREAM, 0);
+    if (fd < 0) return resp;
+    struct timeval tv {90, 0};
+    setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+    setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
+    sockaddr_in addr{};
+    addr.sin_family = AF_INET;
+    addr.sin_port = htons(HttpServer::GetPort());
+    ::inet_pton(AF_INET, "127.0.0.1", &addr.sin_addr);
+    if (::connect(fd, (sockaddr*)&addr, sizeof(addr)) != 0) { ::close(fd); return resp; }
+    SendAllFd(fd, rawRequest);
+    std::string all;
+    char buf[8192];
+    while (true) {
+        ssize_t n = ::recv(fd, buf, sizeof(buf), 0);
+        if (n <= 0) break;
+        all.append(buf, (size_t)n);
+    }
+    ::close(fd);
+    auto sp = all.find(' ');
+    if (sp != std::string::npos) resp.status = std::atoi(all.c_str() + sp + 1);
+    auto sep = all.find("\r\n\r\n");
+    if (sep != std::string::npos) resp.body = all.substr(sep + 4);
+    return resp;
+}
+
+HttpTestResp HttpReq(const char* method, const std::string& path, const std::string& body = "") {
+    std::string raw = std::string(method) + " " + path +
+                      " HTTP/1.1\r\nHost: 127.0.0.1\r\n";
+    if (std::string(method) == "PUT")
+        raw += "Content-Length: " + std::to_string(body.size()) + "\r\n";
+    raw += "\r\n" + body;
+    return HttpRaw(raw);
+}
+
+uint32_t Crc32Of(const uint8_t* data, size_t len) {
+    uint32_t crc = 0xFFFFFFFFu;
+    for (size_t i = 0; i < len; ++i) {
+        crc ^= data[i];
+        for (int k = 0; k < 8; ++k)
+            crc = (crc >> 1) ^ (0xEDB88320u & (uint32_t)-(int32_t)(crc & 1u));
+    }
+    return crc ^ 0xFFFFFFFFu;
+}
+
+// Minimal stored (uncompressed) ZIP with a single entry named "z" — the
+// shape of Steam's cloud-compression wrapper.
+std::vector<uint8_t> MakeStoredZip(const std::string& payload, const std::string& entryName = "z") {
+    std::vector<uint8_t> out;
+    auto u16 = [&](uint32_t v) { out.push_back(uint8_t(v)); out.push_back(uint8_t(v >> 8)); };
+    auto u32 = [&](uint32_t v) { for (int i = 0; i < 4; ++i) out.push_back(uint8_t(v >> (8 * i))); };
+    uint32_t crc = Crc32Of((const uint8_t*)payload.data(), payload.size());
+    uint32_t size = (uint32_t)payload.size();
+    u32(0x04034b50); u16(20); u16(0); u16(0); u16(0); u16(0);
+    u32(crc); u32(size); u32(size); u16((uint32_t)entryName.size()); u16(0);
+    out.insert(out.end(), entryName.begin(), entryName.end());
+    out.insert(out.end(), payload.begin(), payload.end());
+    uint32_t cdOffset = (uint32_t)out.size();
+    u32(0x02014b50); u16(20); u16(20); u16(0); u16(0); u16(0); u16(0);
+    u32(crc); u32(size); u32(size); u16((uint32_t)entryName.size());
+    u16(0); u16(0); u16(0); u16(0); u32(0); u32(0);
+    out.insert(out.end(), entryName.begin(), entryName.end());
+    uint32_t cdSize = (uint32_t)out.size() - cdOffset;
+    u32(0x06054b50); u16(0); u16(0); u16(1); u16(1);
+    u32(cdSize); u32(cdOffset); u16(0);
+    return out;
+}
+
+void TestHttpUploadDownloadRoundTrip() {
+    Reset();
+    CHECK0(HttpServer::GetPort() != 0);
+    auto put = HttpReq("PUT", "/upload/4242/777/save.sav", "hello");
+    CHECK0(put.status == 200);
+    CHECK0(ReadLocal(AppDir() / "save.sav") == "hello");
+
+    auto get = HttpReq("GET", "/download/4242/777/save.sav");
+    CHECK0(get.status == 200);
+    CHECK0(get.body == "hello");
+
+    CHECK0(HttpServer::HasBlob(kAccount, kApp, "save.sav"));
+    CHECK0(HttpServer::GetBlobSize(kAccount, kApp, "save.sav") == 5);
+    auto bytes = HttpServer::ReadBlob(kAccount, kApp, "save.sav");
+    CHECK0(std::string(bytes.begin(), bytes.end()) == "hello");
+
+    CHECK0(HttpServer::DeleteBlob(kAccount, kApp, "save.sav"));
+    CHECK0(!HttpServer::HasBlob(kAccount, kApp, "save.sav"));
+    // Local-only mode: a cloud-active miss would take RetrieveBlob's 35s
+    // quota-window retry path before answering 404.
+    CloudStorage::Shutdown();
+    CloudStorage::Init(g_root.string() + "/", nullptr);
+    CHECK0(HttpReq("GET", "/download/4242/777/save.sav").status == 404);
+    CHECK0(!HttpServer::DeleteBlob(kAccount, kAccount, "save.sav") ||
+           !HttpServer::DeleteBlob(kAccount, kApp, "save.sav")); // already gone
+}
+
+void TestHttpZipUploadDecompressed() {
+    Reset();
+    std::string payload = "compressed-save-bytes";
+    auto zip = MakeStoredZip(payload);
+    std::string zipStr(zip.begin(), zip.end());
+    auto put = HttpReq("PUT", "/upload/4242/777/zipped.sav", zipStr);
+    CHECK0(put.status == 200);
+    // Stored blob is the decompressed payload, not the ZIP bytes.
+    CHECK0(ReadLocal(AppDir() / "zipped.sav") == payload);
+    auto get = HttpReq("GET", "/download/4242/777/zipped.sav");
+    CHECK0(get.status == 200 && get.body == payload);
+
+    // A single-entry ZIP with the wrong inner name is not Steam's wrapper:
+    // stored verbatim.
+    auto zip2 = MakeStoredZip(payload, "x");
+    std::string zip2Str(zip2.begin(), zip2.end());
+    CHECK0(HttpReq("PUT", "/upload/4242/777/raw.sav", zip2Str).status == 200);
+    CHECK0(ReadLocal(AppDir() / "raw.sav").size() == zip2Str.size());
+}
+
+void TestHttpTraversalBlocked() {
+    Reset();
+    CHECK0(HttpReq("PUT", "/upload/4242/777/%2e%2e%2fevil.sav", "x").status == 403);
+    CHECK0(HttpReq("PUT", "/upload/4242/777/%252e%252e%252fevil.sav", "x").status == 403);
+    CHECK0(HttpReq("PUT", "/upload/4242/777//etc/passwd", "x").status == 403);
+    CHECK0(HttpReq("GET", "/download/4242/777/../secret").status == 403);
+    CHECK0(!std::filesystem::exists(g_root / "storage" / "4242" / "evil.sav"));
+    CHECK0(!std::filesystem::exists(g_root / "evil.sav"));
+}
+
+void TestHttpBadRequests() {
+    Reset();
+    CHECK0(HttpReq("GET", "/nope").status == 404);
+    CHECK0(HttpReq("POST", "/download/4242/777/x.sav").status == 404);
+    CHECK0(HttpReq("GET", "/download/0/777/x.sav").status == 400);
+    CHECK0(HttpReq("GET", "/download/abc/777/x.sav").status == 400);
+    CHECK0(HttpReq("GET", "/download/4242/777").status == 400);
+    CHECK0(HttpRaw("GARBAGE\r\n\r\n").status == 400);
+    // Query string is stripped from the filename.
+    CHECK0(HttpReq("PUT", "/upload/4242/777/q.sav", "q").status == 200);
+    auto q = HttpReq("GET", "/download/4242/777/q.sav?raw=1");
+    CHECK0(q.status == 200 && q.body == "q");
+}
+
+void TestHttpMaxUpload() {
+    Reset();
+    HttpServer::SetMaxUploadMB(1);
+    std::string raw = "PUT /upload/4242/777/big.sav HTTP/1.1\r\nHost: 127.0.0.1\r\n"
+                      "Content-Length: 2097152\r\n\r\n";
+    CHECK0(HttpRaw(raw).status == 413);
+    HttpServer::SetMaxUploadMB(0); // <= 0 is ignored: cap stays at 1 MB
+    CHECK0(HttpRaw(raw).status == 413);
+    CHECK0(HttpReq("PUT", "/upload/4242/777/small.sav", "ok").status == 200);
+}
+
+void TestHttpZeroByteUpload() {
+    Reset();
+    // Steam omits Content-Length for 0-byte files: treated as empty upload.
+    auto put = HttpRaw("PUT /upload/4242/777/empty.log HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n");
+    CHECK0(put.status == 200);
+    auto p = AppDir() / "empty.log";
+    CHECK0(std::filesystem::exists(p) && std::filesystem::file_size(p) == 0);
+    auto get = HttpReq("GET", "/download/4242/777/empty.log");
+    CHECK0(get.status == 200 && get.body.empty());
+}
+
+void TestHttpForeignProcessRejected() {
+    Reset();
+    pid_t pid = ::fork();
+    CHECK0(pid >= 0);
+    if (pid == 0) {
+        int fd = ::socket(AF_INET, SOCK_STREAM, 0);
+        sockaddr_in addr{};
+        addr.sin_family = AF_INET;
+        addr.sin_port = htons(HttpServer::GetPort());
+        ::inet_pton(AF_INET, "127.0.0.1", &addr.sin_addr);
+        if (::connect(fd, (sockaddr*)&addr, sizeof(addr)) != 0) ::_exit(2);
+        SendAllFd(fd, "GET /download/4242/777/x.sav HTTP/1.1\r\nHost: x\r\n\r\n");
+        struct timeval tv {10, 0};
+        setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+        char buf[256];
+        ssize_t n = ::recv(fd, buf, sizeof(buf), 0);
+        // Clean EOF or RST (server closed with our request unread) = rejected.
+        ::_exit((n == 0 || (n < 0 && errno == ECONNRESET)) ? 0 : 1);
+    }
+    int status = 0;
+    pid_t w = 0;
+    auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(15);
+    while (std::chrono::steady_clock::now() < deadline) {
+        w = ::waitpid(pid, &status, WNOHANG);
+        if (w == pid) break;
+        std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    }
+    if (w != pid) {
+        ::kill(pid, SIGKILL);
+        ::waitpid(pid, &status, 0);
+        CHECK0(false);
+        return;
+    }
+    CHECK0(WIFEXITED(status) && WEXITSTATUS(status) == 0);
+}
+
+
 } // namespace
 
 int main(int argc, char** argv) {
+    std::signal(SIGPIPE, SIG_IGN);
     g_root = std::filesystem::temp_directory_path() / "cr_cloud_storage_tests";
     const std::string filter = argc > 1 ? argv[1] : "";
     auto run = [&](const char* name, void (*fn)()) {
@@ -830,7 +1063,15 @@ int main(int argc, char** argv) {
     run("PromoteStagedBatchFailures", TestPromoteStagedBatchFailures);
     run("FetchCloudMetadataStatus", TestFetchCloudMetadataStatus);
     run("StagedBatchListingAndRemoval", TestStagedBatchListingAndRemoval);
+    run("HttpUploadDownloadRoundTrip", TestHttpUploadDownloadRoundTrip);
+    run("HttpZipUploadDecompressed", TestHttpZipUploadDecompressed);
+    run("HttpTraversalBlocked", TestHttpTraversalBlocked);
+    run("HttpBadRequests", TestHttpBadRequests);
+    run("HttpMaxUpload", TestHttpMaxUpload);
+    run("HttpZeroByteUpload", TestHttpZeroByteUpload);
+    run("HttpForeignProcessRejected", TestHttpForeignProcessRejected);
 
+    HttpServer::Stop();
     CloudStorage::Shutdown();
     std::error_code ec;
     std::filesystem::remove_all(g_root, ec);

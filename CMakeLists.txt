@@ -502,6 +502,8 @@ set(CLOUD_STORAGE_TEST_PLATFORM_SOURCES
     src/platform/linux/log.cpp
     src/platform/linux/platform_linux.cpp
     src/platform/linux/http_util.cpp
+    src/platform/linux/http_server.cpp
+    src/platform/linux/file_util.cpp
     src/platform/linux/http_transport_linux.cpp
     src/platform/linux/token_store_linux.cpp
 )
