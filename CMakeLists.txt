@@ -310,6 +310,23 @@ if(EXISTS ${CMAKE_SOURCE_DIR}/tests/batch_merge_tests.cpp)
     add_test(NAME batch_merge_tests COMMAND batch_merge_tests)
 endif()
 
+if(EXISTS ${CMAKE_SOURCE_DIR}/tests/rpc_handlers_tests.cpp)
+    add_executable(rpc_handlers_tests
+        tests/rpc_handlers_tests.cpp
+        src/common/rpc_handlers.cpp
+        src/common/batch_tracker.cpp
+        src/common/batch_merge.cpp
+        src/common/cloud_paths.cpp
+        src/common/protobuf.cpp
+        src/common/coop_yield.cpp
+        src/platform/linux/http_util.cpp
+        src/platform/linux/platform_linux.cpp
+    )
+    target_include_directories(rpc_handlers_tests PRIVATE src/common src/platform/linux)
+    target_link_libraries(rpc_handlers_tests PRIVATE pthread dl)
+    add_test(NAME rpc_handlers_tests COMMAND rpc_handlers_tests)
+endif()
+
 if(EXISTS ${CMAKE_SOURCE_DIR}/tests/cloud_rpc_utils_tests.cpp)
     add_executable(cloud_rpc_utils_tests
         tests/cloud_rpc_utils_tests.cpp
