@@ -101,9 +101,16 @@ struct FakeState {
 
 FakeState F;
 std::mutex g_syncMutex;
-uint64_t Key(uint32_t a, uint32_t app) { return CloudIntercept::MakeAppAccountKey(a, app); }
+// Local copy of the production key formula (batch_tracker.h): calling the
+// inline MakeAppAccountKey here generates an out-of-line reference at -O3.
+uint64_t Key(uint32_t a, uint32_t app) { return (static_cast<uint64_t>(a) << 32) | app; }
 
 void Reset() {
+  // Detached workers from the previous test (prefetch, async publish) may still
+  // be inside the fakes; wait for them to drain before tearing F down.
+  for (int i = 0; i < 200 && F.inflightEntered == false; ++i)
+    std::this_thread::sleep_for(std::chrono::milliseconds(5));
+  std::this_thread::sleep_for(std::chrono::milliseconds(50));
   // FakeState holds an atomic + mutex; rebuild it in place instead of assigning.
   F.~FakeState();
   new (&F) FakeState();
