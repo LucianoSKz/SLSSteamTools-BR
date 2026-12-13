@@ -35,6 +35,30 @@ jobs:
           sudo apt-get install -y -qq shellcheck
           shellcheck -S style scripts/*.sh test/*.sh
 
+  coverage:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v5
+      - name: Configure (coverage)
+        run: cmake -S . -B build_cov -DCMAKE_BUILD_TYPE=Debug -DCMAKE_CXX_FLAGS="--coverage -O0 -g" -DCMAKE_C_FLAGS="--coverage -O0 -g"
+      - name: Build
+        run: cmake --build build_cov -j"$(nproc)"
+      - name: Test
+        run: ctest --test-dir build_cov --output-on-failure
+      - name: Coverage report
+        run: |
+          python3 scripts/coverage_report.py build_cov coverage-report.txt
+          head -1 coverage-report.txt >> "$GITHUB_STEP_SUMMARY"
+          echo "" >> "$GITHUB_STEP_SUMMARY"
+          echo "Lowest-coverage src files:" >> "$GITHUB_STEP_SUMMARY"
+          grep -v '^TOTAL' coverage-report.txt | head -15 >> "$GITHUB_STEP_SUMMARY"
+      - name: Upload coverage report
+        uses: actions/upload-artifact@v5
+        with:
+          name: coverage-report
+          path: coverage-report.txt
+
   ui-tests:
     runs-on: ubuntu-24.04
     permissions:
