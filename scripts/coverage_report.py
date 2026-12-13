@@ -3,10 +3,12 @@
 
 Usage: coverage_report.py <build_dir> [output_file]
 
-For each .gcda, gcov runs in its own output directory (plain gcov runs in a
-shared directory overwrite same-named .gcov files and under-report). Modern
-gcov prints the per-file summary on stdout. Only src/** files are reported;
-duplicates across targets keep the highest executed-line count.
+For each .gcda, gcov runs in place in the object's own directory: older gcov
+(GCC 11 on the CI runner) fails to find data through symlinked .gcda/.gcno
+copies in a scratch dir, silently reporting 0.00% for test-only objects.
+Modern gcov prints the per-file summary on stdout, which is what we parse
+(the .gcov files it also drops next to the objects are ignored). Only src/**
+files are reported; duplicates across targets keep the highest executed count.
 """
 import glob
 import os
@@ -18,26 +20,15 @@ SUMMARY_RE = re.compile(r"File '(.+?)'\nLines executed:([\d.]+)% of (\d+)")
 
 
 def collect(build_dir):
-    out_root = os.path.join(build_dir, "gcov-out")
-    os.makedirs(out_root, exist_ok=True)
     found = {}
-    idx = 0
     for gcda in glob.glob(os.path.join(build_dir, "**/*.gcda"), recursive=True):
-        # Absolute paths: the symlinks below live in gcov-out/<i>/, so relative
-        # targets would dangle when build_dir itself is relative.
         gcda = os.path.abspath(gcda)
         base = os.path.basename(gcda)[:-5]
         gcno = gcda[:-5] + ".gcno"
         if not os.path.exists(gcno):
             continue
-        work = os.path.join(out_root, str(idx))
-        idx += 1
-        os.makedirs(work, exist_ok=True)
-        for src in (gcda, gcno):
-            dst = os.path.join(work, os.path.basename(src))
-            if not os.path.exists(dst):
-                os.symlink(src, dst)
-        r = subprocess.run(["gcov", "-o", ".", base + ".gcno"], cwd=work,
+        r = subprocess.run(["gcov", "-o", ".", base + ".gcno"],
+                           cwd=os.path.dirname(gcda),
                            capture_output=True, text=True)
         for m in SUMMARY_RE.finditer(r.stdout):
             path = m.group(1)
