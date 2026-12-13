@@ -327,6 +327,26 @@ if(EXISTS ${CMAKE_SOURCE_DIR}/tests/rpc_handlers_tests.cpp)
     add_test(NAME rpc_handlers_tests COMMAND rpc_handlers_tests)
 endif()
 
+if(EXISTS ${CMAKE_SOURCE_DIR}/tests/parser_tests.cpp)
+    add_executable(parser_tests
+        tests/parser_tests.cpp
+        src/common/vdf.cpp
+        src/common/json.cpp
+        src/common/cloud_paths.cpp
+    )
+    target_include_directories(parser_tests PRIVATE src/common)
+    add_test(NAME parser_tests COMMAND parser_tests)
+endif()
+
+if(EXISTS ${CMAKE_SOURCE_DIR}/tests/sha256_tests.cpp)
+    add_executable(sha256_tests
+        tests/sha256_tests.cpp
+        src/common/sha256_hmac.cpp
+    )
+    target_include_directories(sha256_tests PRIVATE src/common)
+    add_test(NAME sha256_tests COMMAND sha256_tests)
+endif()
+
 if(EXISTS ${CMAKE_SOURCE_DIR}/tests/cloud_rpc_utils_tests.cpp)
     add_executable(cloud_rpc_utils_tests
         tests/cloud_rpc_utils_tests.cpp
