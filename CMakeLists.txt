@@ -493,6 +493,20 @@ if(EXISTS ${CMAKE_SOURCE_DIR}/tests/local_storage_tests.cpp)
     add_test(NAME local_storage_tests COMMAND local_storage_tests)
 endif()
 
+if(EXISTS ${CMAKE_SOURCE_DIR}/tests/vtable_hook_tests.cpp)
+    add_library(steamclient_stub SHARED tests/steamclient_stub.cpp)
+    set_target_properties(steamclient_stub PROPERTIES OUTPUT_NAME steamclient PREFIX "" SUFFIX ".so")
+    add_executable(vtable_hook_tests
+        tests/vtable_hook_tests.cpp
+        src/platform/linux/vtable_hook.cpp
+    )
+    add_dependencies(vtable_hook_tests steamclient_stub)
+    target_compile_definitions(vtable_hook_tests PRIVATE STEAMCLIENT_STUB_PATH="$<TARGET_FILE:steamclient_stub>")
+    target_include_directories(vtable_hook_tests PRIVATE src/common src/platform/linux)
+    target_link_libraries(vtable_hook_tests PRIVATE pthread dl)
+    add_test(NAME vtable_hook_tests COMMAND vtable_hook_tests)
+endif()
+
 if(EXISTS ${CMAKE_SOURCE_DIR}/tests/parser_tests.cpp)
     add_executable(parser_tests
         tests/parser_tests.cpp
