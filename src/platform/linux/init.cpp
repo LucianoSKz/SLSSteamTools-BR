@@ -17,6 +17,7 @@ const char* CR_GetVersion() { return CR_VERSION_STRING; }
 #include "legacy_metadata_cleanup.h"
 #include "log.h"
 #include "rpc_handlers.h"
+#include "stats_handlers.h"
 #include "steam_kv_injector.h"
 #include "xdg.h"
 
@@ -790,6 +791,11 @@ static void OnUnload()
 
     // No-op (sync-icon state writer was never wired up); kept for contract.
     CloudIntercept::FlushPendingSyncStates();
+
+    // End active sessions and flush dirty stats to disk; the resulting push
+    // registers with InflightSyncScope, which CloudStorage::Shutdown drains.
+    if (g_initialized.load(std::memory_order_acquire))
+        StatsHandlers::Shutdown();
 
     // Shut down cloud storage (signals workers, drains queue with timeout)
     CloudStorage::Shutdown();
