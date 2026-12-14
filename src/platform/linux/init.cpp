@@ -32,6 +32,8 @@ const char* CR_GetVersion() { return CR_VERSION_STRING; }
 #include <cstring>
 #include <cstdio>
 #include <atomic>
+#include <memory>
+#include <thread>
 #include <string>
 #include <cstdint>
 #include <pthread.h>
@@ -794,8 +796,23 @@ static void OnUnload()
 
     // End active sessions and flush dirty stats to disk; the resulting push
     // registers with InflightSyncScope, which CloudStorage::Shutdown drains.
-    if (g_initialized.load(std::memory_order_acquire))
-        StatsHandlers::Shutdown();
+    // Bounded wait: a wedged fsync must not hang Steam's exit -- detach on
+    // timeout, same discipline as the poller join in BeginShutdown.
+    if (g_initialized.load(std::memory_order_acquire)) {
+        auto done = std::make_shared<std::atomic<bool>>(false);
+        std::thread flusher([done] {
+            StatsHandlers::Shutdown();
+            done->store(true, std::memory_order_release);
+        });
+        for (int i = 0; i < 300 && !done->load(std::memory_order_acquire); ++i)
+            usleep(10000); // 10ms, up to 3s total
+        if (done->load(std::memory_order_acquire)) {
+            flusher.join();
+        } else {
+            DebugLog("[CR] OnUnload: stats flush wedged -- detaching\n");
+            flusher.detach();
+        }
+    }
 
     // Shut down cloud storage (signals workers, drains queue with timeout)
     CloudStorage::Shutdown();
