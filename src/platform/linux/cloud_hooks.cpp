@@ -730,14 +730,6 @@ static void EnsureInitialized() {
                 uint32_t accountId = CloudIntercept::GetAccountId();
                 if (accountId == 0) return {};
                 return CloudStorage::ListLegacyPlaytimeAppIds(accountId);
-            },
-            // listLegacy: one List of the account root replaces per-app stats.json GETs at seed.
-            []() -> std::vector<uint32_t> {
-                CloudStorage::InflightSyncScope guard;
-                if (!guard.entered) return {};
-                uint32_t accountId = CloudIntercept::GetAccountId();
-                if (accountId == 0) return {};
-                return CloudStorage::ListLegacyStatAppIds(accountId);
             });
         // Track playtime/stats for namespace (lua) apps only -- real owned games
         // must never have their playtime recorded or synced.
