@@ -15,7 +15,11 @@ uint64_t Epoch(uint32_t appId, bool refresh) {
     using Query = uint64_t (*)(uint32_t, uint32_t, uint32_t);
     static const auto query = reinterpret_cast<Query>(
         dlsym(RTLD_DEFAULT, "slsteam_local_stats_epoch_v1"));
-    return query ? query(appId, account, refresh ? 1 : 0) : 0;
+    // dlsym resolves to our own weak fallback stub when SLSsteam does not
+    // provide the capability (audit namespace is invisible to RTLD_DEFAULT).
+    // Without it, namespace-set membership is the available local evidence.
+    if (!query || query == &slsteam_local_stats_epoch_v1) return 1;
+    return query(appId, account, refresh ? 1 : 0);
 }
 bool IsLocalApp(uint32_t appId) { return Epoch(appId) != 0; }
 
