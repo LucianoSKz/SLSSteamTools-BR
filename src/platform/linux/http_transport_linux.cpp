@@ -48,6 +48,7 @@ typedef CURLcode (*curl_easy_setopt_fn)(CURL*, CURLoption, ...);
 typedef CURLcode (*curl_easy_perform_fn)(CURL*);
 typedef CURLcode (*curl_easy_getinfo_fn)(CURL*, int, ...);
 typedef void (*curl_easy_cleanup_fn)(CURL*);
+typedef void (*curl_easy_reset_fn)(CURL*);
 typedef struct curl_slist* (*curl_slist_append_fn)(struct curl_slist*, const char*);
 typedef void (*curl_slist_free_all_fn)(struct curl_slist*);
 
@@ -61,6 +62,7 @@ struct CurlAPI {
     curl_easy_perform_fn easy_perform = nullptr;
     curl_easy_getinfo_fn easy_getinfo = nullptr;
     curl_easy_cleanup_fn easy_cleanup = nullptr;
+    curl_easy_reset_fn easy_reset = nullptr;
     curl_slist_append_fn slist_append = nullptr;
     curl_slist_free_all_fn slist_free_all = nullptr;
 };
@@ -115,11 +117,12 @@ static bool InitCurl() {
     g_curl.easy_perform = (curl_easy_perform_fn)dlsym(g_curl.handle, "curl_easy_perform");
     g_curl.easy_getinfo = (curl_easy_getinfo_fn)dlsym(g_curl.handle, "curl_easy_getinfo");
     g_curl.easy_cleanup = (curl_easy_cleanup_fn)dlsym(g_curl.handle, "curl_easy_cleanup");
+    g_curl.easy_reset   = (curl_easy_reset_fn)dlsym(g_curl.handle, "curl_easy_reset");
     g_curl.slist_append = (curl_slist_append_fn)dlsym(g_curl.handle, "curl_slist_append");
     g_curl.slist_free_all = (curl_slist_free_all_fn)dlsym(g_curl.handle, "curl_slist_free_all");
 
     if (!g_curl.easy_init || !g_curl.easy_setopt || !g_curl.easy_perform ||
-        !g_curl.easy_getinfo || !g_curl.easy_cleanup) {
+        !g_curl.easy_getinfo || !g_curl.easy_cleanup || !g_curl.easy_reset) {
         LOG("[HTTP] libcurl missing required symbols");
         dlclose(g_curl.handle);
         g_curl.handle = nullptr;
@@ -137,6 +140,31 @@ static bool InitCurl() {
 
     return true;
 }
+
+// One easy handle per thread, reset between requests. A fresh handle per call
+// also throws away libcurl's connection cache, so every request pays a new
+// TCP+TLS handshake (~200ms measured per blob against a real endpoint).
+namespace {
+struct ThreadHandle {
+    CURL* h = nullptr;
+    ~ThreadHandle() {
+        if (!h) return;
+        std::lock_guard<std::mutex> lock(g_curlHandleMutex);
+        g_curl.easy_cleanup(h);
+    }
+};
+
+CURL* AcquireHandle() {
+    thread_local ThreadHandle th;
+    if (th.h) {
+        g_curl.easy_reset(th.h);
+        return th.h;
+    }
+    std::lock_guard<std::mutex> lock(g_curlHandleMutex);
+    th.h = g_curl.easy_init();
+    return th.h;
+}
+} // namespace
 
 static size_t WriteCallback(const char* data, size_t size, size_t nmemb, std::string* out) {
     size_t total = size * nmemb;
@@ -211,11 +239,7 @@ static HttpUtil::HttpResp CurlRequest(const char* logTag, const char* method,
         else safeUrl += c;
     }
 
-    CURL* curl;
-    {
-        std::lock_guard<std::mutex> lock(g_curlHandleMutex);
-        curl = g_curl.easy_init();
-    }
+    CURL* curl = AcquireHandle();
     if (!curl) return resp;
 
     // libcurl's alarm()-based DNS timeout longjmps from whichever thread gets
@@ -277,10 +301,6 @@ static HttpUtil::HttpResp CurlRequest(const char* logTag, const char* method,
     g_curl.easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &httpCode);
 
     if (slist && g_curl.slist_free_all) g_curl.slist_free_all(slist);
-    {
-        std::lock_guard<std::mutex> lock(g_curlHandleMutex);
-        g_curl.easy_cleanup(curl);
-    }
 
     if (res != 0) {
         LOG("%s curl failed: %d (%s %s)", logTag, res, method,

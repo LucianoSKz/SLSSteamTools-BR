@@ -5,6 +5,7 @@
 #include "cloud_provider_base.h"
 
 #include <arpa/inet.h>
+#include <atomic>
 #include <csignal>
 #include <cstring>
 #include <iostream>
@@ -32,11 +33,12 @@ static std::mutex g_mu;
 static std::vector<Recorded> g_reqs;
 static int g_port = 0;
 static volatile bool g_stop = false;
+static std::atomic<int> g_accepts{0};
 
-static bool ReadRequest(int fd, Recorded& r) {
+static bool ReadRequest(int fd, Recorded& r, int timeoutSec = 5) {
     std::string buf;
     char tmp[4096];
-    struct timeval tv {5, 0};
+    struct timeval tv {timeoutSec, 0};
     setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
     size_t headerEnd = std::string::npos;
     while (headerEnd == std::string::npos && buf.size() < 1 << 20) {
@@ -95,6 +97,10 @@ static void Respond(int fd, const Recorded& r) {
         std::string body = r.method + " " + r.path + " " + r.body;
         SendAll(fd, base + "200 OK\r\nContent-Length: " + std::to_string(body.size()) +
                     "\r\nConnection: close\r\n\r\n" + body);
+    } else if (r.path == "/keepalive") {
+        std::string body = "hi";
+        SendAll(fd, base + "200 OK\r\nContent-Length: " + std::to_string(body.size()) +
+                    "\r\nConnection: keep-alive\r\n\r\n" + body);
     } else if (r.path == "/redir") {
         SendAll(fd, base + "302 Found\r\nLocation: http://127.0.0.1:" +
                     std::to_string(g_port) + "/final\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
@@ -115,10 +121,16 @@ static void ServerLoop(int listenFd) {
         setsockopt(listenFd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
         int fd = accept(listenFd, nullptr, nullptr);
         if (fd < 0) continue;
-        Recorded r;
-        if (ReadRequest(fd, r)) {
+        ++g_accepts;
+        // Serve requests on the same connection until the client hangs up, so a
+        // client that reuses connections is observable via g_accepts.
+        while (!g_stop) {
+            Recorded r;
+            // Short tail timeout: the client's idle keep-alive socket is normal.
+            if (!ReadRequest(fd, r, g_reqs.empty() ? 5 : 1)) break;
             { std::lock_guard<std::mutex> lk(g_mu); g_reqs.push_back(r); }
             Respond(fd, r);
+            if (r.path != "/keepalive") break;
         }
         close(fd);
     }
@@ -194,6 +206,18 @@ int main() {
     auto r4 = t->RequestUrl("GET", base + "/missing", "", {});
     CHECK(r4.status == 404);
     CHECK(r4.body == "nope");
+
+    // Connection reuse: the transport keeps one easy handle per thread, so three
+    // sequential requests must share a single TCP connection.
+    {
+        int acceptsBefore = g_accepts.load();
+        for (int i = 0; i < 3; ++i) {
+            auto rk = t->RequestUrl("GET", base + "/keepalive", "", {});
+            CHECK(rk.status == 200);
+            CHECK(rk.body == "hi");
+        }
+        CHECK(g_accepts.load() - acceptsBefore == 1);
+    }
 
     // RequestUrl does NOT follow redirects; Location is surfaced
     auto r5 = t->RequestUrl("GET", base + "/redir", "", {});
