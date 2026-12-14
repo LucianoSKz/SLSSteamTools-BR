@@ -18,7 +18,7 @@
 
 namespace CloudWorkQueue {
 
-static ICloudProvider*                     g_provider = nullptr;
+static ICloudProvider*                     g_provider = nullptr; // read only under g_queueMutex
 static std::atomic<bool>                  g_shuttingDown{false};
 
 static std::list<WorkItem>               g_workQueue;
@@ -90,7 +90,7 @@ static void EnsureDefaultReporter() {
 
 // Forward declarations for interdependencies
 static void OnCloudSuccess();
-static void OnCloudFailure(const char* operation, const std::string& path);
+static void OnCloudFailure(const std::string& providerName, const char* operation, const std::string& path);
 static void WorkerLoop(int threadId);
 static bool RequeueFromWorker(WorkItem item);
 static void StopWorkers(std::chrono::steady_clock::time_point deadline);
@@ -145,10 +145,10 @@ void ShowErrorDialog(const std::string& message) {
     if (g_reporter) g_reporter(message);
 }
 
-static void OnCloudFailure(const char* operation, const std::string& path) {
+static void OnCloudFailure(const std::string& providerName, const char* operation, const std::string& path) {
     int fails = ++g_consecutiveFails;
     if (fails == FAIL_THRESHOLD) {
-        std::string provName = g_provider ? g_provider->Name() : "Cloud";
+        std::string provName = providerName.empty() ? "Cloud" : providerName;
         ShowErrorDialog(
             provName + " sync error: " + std::string(operation) +
             " has failed " + std::to_string(fails) + " times.\n\n"
@@ -269,6 +269,7 @@ static void WorkerLoop(int threadId) {
     };
     while (g_workerRunning && !stale()) {
         WorkItem item;
+        ICloudProvider* provider = nullptr;
         {
             std::unique_lock<std::mutex> lock(g_queueMutex);
             auto eligibleNow = [](const WorkItem& q) {
@@ -312,11 +313,19 @@ static void WorkerLoop(int threadId) {
             g_workQueue.erase(workIt);
             ++g_activeWorkers;
             ++g_activePaths[item.cloudPath];
+            // Capture the provider once, under the lock: Init() swaps it only
+            // after stopping workers, so a worker can never push work into a
+            // provider that replaced the one it dequeued under.
+            provider = g_provider;
             if (item.bestEffort) ++g_activeBestEffortPaths[item.cloudPath];
             if (item.type == WorkItem::Delete) ++g_activeDeletes[item.cloudPath];
         }
 
-        if (!g_provider) {
+        uint64_t uploadFp = 0;
+        if (item.type == WorkItem::Upload && !item.data.empty())
+            uploadFp = FingerprintUpload(item.data);
+
+        if (!provider) {
             std::lock_guard<std::mutex> lk(g_queueMutex);
             auto it = g_activePaths.find(item.cloudPath);
             if (it != g_activePaths.end() && --it->second <= 0) g_activePaths.erase(it);
@@ -362,7 +371,7 @@ static void WorkerLoop(int threadId) {
             switch (item.type) {
             case WorkItem::Upload:
                 if (item.skipIfExists) {
-                    auto exists = g_provider->CheckExists(item.cloudPath);
+                    auto exists = provider->CheckExists(item.cloudPath);
                     if (exists == ICloudProvider::ExistsStatus::Exists) {
                         LOG("[CloudStorage] BG upload skipped existing [%d]: %s",
                             threadId, item.cloudPath.c_str());
@@ -373,7 +382,7 @@ static void WorkerLoop(int threadId) {
                     if (exists == ICloudProvider::ExistsStatus::Error && item.existsCheckRetries++ < 3) {
                         LOG("[CloudStorage] BG upload deferred after existence check failure [%d]: %s",
                             threadId, item.cloudPath.c_str());
-                        OnCloudFailure("Exists", item.cloudPath);
+                        OnCloudFailure(provider->Name(), "Exists", item.cloudPath);
                         int delayMs = g_retryBackoffUnitMs.load() << (item.existsCheckRetries - 1);
                         item.notBefore = std::chrono::steady_clock::now()
                             + std::chrono::milliseconds(delayMs);
@@ -386,11 +395,11 @@ static void WorkerLoop(int threadId) {
                     if (exists == ICloudProvider::ExistsStatus::Error) {
                         LOG("[CloudStorage] BG upload abandoned after repeated existence check failures [%d]: %s",
                             threadId, item.cloudPath.c_str());
-                        OnCloudFailure("Exists", item.cloudPath);
+                        OnCloudFailure(provider->Name(), "Exists", item.cloudPath);
                         break;
                     }
                 }
-                if (g_provider->Upload(item.cloudPath, item.data.data(), item.data.size())) {
+                if (provider->Upload(item.cloudPath, item.data.data(), item.data.size())) {
                     LOG("[CloudStorage] BG upload OK [%d]: %s (%zu bytes)",
                         threadId, item.cloudPath.c_str(), item.data.size());
                     OnCloudSuccess();
@@ -398,7 +407,7 @@ static void WorkerLoop(int threadId) {
                     uploadedBytes = true;
                 } else {
                     LOG("[CloudStorage] BG upload FAILED [%d]: %s", threadId, item.cloudPath.c_str());
-                    OnCloudFailure("Upload", item.cloudPath);
+                    OnCloudFailure(provider->Name(), "Upload", item.cloudPath);
                     if (item.transferRetries++ < 3) {
                         int delayMs = g_retryBackoffUnitMs.load() << (item.transferRetries - 1);
                         item.notBefore = std::chrono::steady_clock::now()
@@ -411,13 +420,13 @@ static void WorkerLoop(int threadId) {
                 }
                 break;
             case WorkItem::Delete:
-                if (g_provider->Remove(item.cloudPath)) {
+                if (provider->Remove(item.cloudPath)) {
                     LOG("[CloudStorage] BG delete OK [%d]: %s", threadId, item.cloudPath.c_str());
                     OnCloudSuccess();
                     success = true;
                 } else {
                     LOG("[CloudStorage] BG delete FAILED [%d]: %s", threadId, item.cloudPath.c_str());
-                    OnCloudFailure("Delete", item.cloudPath);
+                    OnCloudFailure(provider->Name(), "Delete", item.cloudPath);
                     if (item.transferRetries++ < 3) {
                         int delayMs = g_retryBackoffUnitMs.load() << (item.transferRetries - 1);
                         item.notBefore = std::chrono::steady_clock::now()
@@ -464,7 +473,7 @@ static void WorkerLoop(int threadId) {
                 if (itemType == WorkItem::Upload && uploadedBytes) {
                     // item.data valid (upload succeeded, no move).
                     g_recentUploadFingerprints[activePath] = {
-                        FingerprintUpload(item.data), std::chrono::steady_clock::now()
+                        uploadFp, std::chrono::steady_clock::now()
                     };
                 } else if (itemType == WorkItem::Delete) {
                     g_recentUploadFingerprints.erase(activePath);
@@ -483,6 +492,10 @@ static void WorkerLoop(int threadId) {
 }
 
 void EnqueueWork(WorkItem item) {
+    // FNV over the whole buffer: keep it outside the lock so a large save
+    // cannot stall every other worker and drainer.
+    const uint64_t uploadFp = item.type == WorkItem::Upload && !item.data.empty()
+        ? FingerprintUpload(item.data) : 0;
     {
         std::lock_guard<std::mutex> lock(g_queueMutex);
         g_failedPaths.erase(item.cloudPath);
@@ -491,7 +504,7 @@ void EnqueueWork(WorkItem item) {
         if (item.type == WorkItem::Delete) {
             ClearRecentUploadForDeleteLocked(item.cloudPath);
         } else if (item.type == WorkItem::Upload) {
-            uint64_t fingerprint = FingerprintUpload(item.data);
+            uint64_t fingerprint = uploadFp;
             auto now = std::chrono::steady_clock::now();
             PruneRecentUploadFingerprintsLocked(now);
 
@@ -568,7 +581,10 @@ static bool RequeueFromWorker(WorkItem item) {
 }
 
 void DrainQueue() {
-    if (!g_provider) return;
+    {
+        std::lock_guard<std::mutex> lock(g_queueMutex);
+        if (!g_provider) return;
+    }
 
     LOG("[CloudStorage] DrainQueue: waiting for background work to complete...");
 
@@ -592,7 +608,10 @@ void DrainQueue() {
 }
 
 bool DrainQueueForApp(uint32_t accountId, uint32_t appId) {
-    if (!g_provider) return true;
+    {
+        std::lock_guard<std::mutex> lock(g_queueMutex);
+        if (!g_provider) return true;
+    }
 
     std::string prefix = std::to_string(accountId) + "/" + std::to_string(appId) + "/";
 
@@ -668,12 +687,12 @@ void Init(ICloudProvider* provider, Reporter reporter) {
         StopWorkers(std::chrono::steady_clock::now() + std::chrono::seconds(5));
     }
 
-    g_provider = provider;
     g_reporter = reporter ? reporter : [](const std::string&) {};
     g_shuttingDown.store(false, std::memory_order_seq_cst);
     g_consecutiveFails.store(0, std::memory_order_seq_cst);
     {
         std::lock_guard<std::mutex> lock(g_queueMutex);
+        g_provider = provider;
         g_workQueue.clear();
         g_uploadIndex.clear();
         g_activePaths.clear();
@@ -684,7 +703,7 @@ void Init(ICloudProvider* provider, Reporter reporter) {
         g_recentUploadFingerprints.clear();
     }
 
-    if (g_provider) {
+    if (provider) {
         g_workerRunning = true;
         int workerCount = g_workerThreadCount.load();
         if (workerCount < 1) workerCount = 1;

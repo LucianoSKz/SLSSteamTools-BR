@@ -23,6 +23,7 @@ static int g_failures = 0;
 namespace {
 
 struct FakeProvider : ICloudProvider {
+    const char* fakeName = "fake";
     mutable std::mutex mu;
     std::unordered_map<std::string, std::vector<uint8_t>> store;
     std::atomic<int> uploads{0};
@@ -39,7 +40,7 @@ struct FakeProvider : ICloudProvider {
     bool gateOpen = false;
     int gateEntered = 0;
 
-    const char* Name() const override { return "fake"; }
+    const char* Name() const override { return fakeName; }
     bool Init(const std::string&) override { return true; }
     void Shutdown() override {}
     bool IsAuthenticated() const override { return true; }
@@ -287,6 +288,69 @@ void TestReinitRetiresOldGeneration() {
     }
 }
 
+// A worker dequeues under one provider; a re-Init in the middle of that item's
+// I/O must keep the item on its original provider and let the retired worker
+// drop out without doing more work (no retry upload into the new provider).
+void TestGenerationSwapDuringInflight() {
+    struct GateProvider : FakeProvider {
+        bool Upload(const std::string& path, const uint8_t* data, size_t len) override {
+            ++uploads;
+            std::unique_lock<std::mutex> lk(mu);
+            ++gateEntered;
+            gateCv.notify_all();
+            gateCv.wait(lk, [&] { return gateOpen; });
+            store[path] = std::vector<uint8_t>(data, data + len);
+            return true;
+        }
+    };
+
+    // FakeProvider::Upload only parks on the gate when it is armed.
+    FakeProvider oldP;
+    oldP.gateArmed = true;
+    oldP.fakeName = "old";
+    GateProvider newP;
+    newP.fakeName = "new";
+    newP.gateOpen = true; // the new provider must never block
+
+    CloudWorkQueue::Shutdown();
+    CloudWorkQueue::SetWorkerThreadCount(1);
+    CloudWorkQueue::SetRetryBackoffUnitMs(0);
+    CloudWorkQueue::Init(&oldP);
+
+    const std::string p = "4242/777/saves/inflight.sav";
+    CloudWorkQueue::EnqueueWork(Upload(p, "payload"));
+
+    // Wait until the worker is inside the old provider's Upload.
+    {
+        std::unique_lock<std::mutex> lk(oldP.mu);
+        bool entered = oldP.gateCv.wait_for(lk, std::chrono::seconds(5),
+            [&] { return oldP.gateEntered > 0; });
+        CHECK0(entered);
+    }
+
+    // Re-Init under a new provider while the old upload is in flight. Init
+    // retires the generation and waits up to 5s for the worker; the gate
+    // holds it there, so release it from a helper thread.
+    std::thread releaser([&] {
+        std::this_thread::sleep_for(std::chrono::milliseconds(200));
+        {
+            std::lock_guard<std::mutex> lk(oldP.mu);
+            oldP.gateOpen = true;
+        }
+        oldP.gateCv.notify_all();
+    });
+    CloudWorkQueue::Init(&newP);
+    releaser.join();
+
+    CHECK0(oldP.uploads.load() == 1);
+    CHECK0(oldP.Has(p));
+    CHECK0(newP.uploads.load() == 0);
+    CHECK0(!newP.Has(p));
+
+    CloudWorkQueue::Shutdown();
+    CloudWorkQueue::Init(&g_provider);
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -302,6 +366,7 @@ int main(int argc, char** argv) {
     if (run("TestDeleteBarrierPreventsIdenticalDedup")) TestDeleteBarrierPreventsIdenticalDedup();
     if (run("TestBestEffortDoesNotBlockAppDrain")) TestBestEffortDoesNotBlockAppDrain();
     if (run("TestReinitRetiresOldGeneration")) TestReinitRetiresOldGeneration();
+    if (run("TestGenerationSwapDuringInflight")) TestGenerationSwapDuringInflight();
     CloudWorkQueue::Shutdown();
     if (g_failures == 0) { std::printf("cloud_work_queue_tests: all tests passed\n"); return 0; }
     std::printf("cloud_work_queue_tests: %d failure(s)\n", g_failures);
