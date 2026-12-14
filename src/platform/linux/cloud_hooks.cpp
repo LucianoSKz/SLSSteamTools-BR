@@ -713,6 +713,14 @@ static void EnsureInitialized() {
                 if (CloudStorage::DownloadLegacyPlaytimeBlob(accountId, appId, data))
                     return std::string(reinterpret_cast<const char*>(data.data()), data.size());
                 return std::string();
+            },
+            // listLegacyPlaytime: one List of blobs/Playtime/ replaces per-app GETs at seed.
+            []() -> std::vector<uint32_t> {
+                CloudStorage::InflightSyncScope guard;
+                if (!guard.entered) return {};
+                uint32_t accountId = CloudIntercept::GetAccountId();
+                if (accountId == 0) return {};
+                return CloudStorage::ListLegacyPlaytimeAppIds(accountId);
             });
         // Track playtime/stats for namespace (lua) apps only -- real owned games
         // must never have their playtime recorded or synced.

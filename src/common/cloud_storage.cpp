@@ -539,6 +539,24 @@ bool DownloadLegacyPlaytimeBlob(uint32_t accountId, uint32_t appId,
     return g_provider->Download(path, outData) && !outData.empty();
 }
 
+std::vector<uint32_t> ListLegacyPlaytimeAppIds(uint32_t accountId) {
+    std::vector<uint32_t> out;
+    if (!g_provider || !g_provider->IsAuthenticated()) return out;
+    const std::string prefix = CloudBlobPath(accountId, CloudIntercept::kAccountScopeAppId,
+                                             "Playtime/");
+    for (auto& fi : g_provider->List(prefix)) {
+        if (fi.path.rfind(prefix, 0) != 0) continue;
+        std::string leaf = fi.path.substr(prefix.size());
+        const std::string ext = ".bin";
+        if (leaf.size() <= ext.size() ||
+            leaf.substr(leaf.size() - ext.size()) != ext) continue;
+        uint32_t appId = 0;
+        if (ParseU32(leaf.substr(0, leaf.size() - ext.size()), appId) && appId != 0)
+            out.push_back(appId);
+    }
+    return out;
+}
+
 static void EnqueueCloudDelete(const std::string& cloudPath) {
     CloudWorkQueue::WorkItem wi;
     wi.type = CloudWorkQueue::WorkItem::Delete;

@@ -113,6 +113,9 @@ MetadataFetch FetchCloudMetadataStatus(uint32_t accountId, uint32_t appId,
 // <acct>/0/blobs/Playtime/<appId>.bin). False if absent/unavailable. Migration-only.
 bool DownloadLegacyPlaytimeBlob(uint32_t accountId, uint32_t appId,
     std::vector<uint8_t>& outData);
+// AppIds with a legacy Playtime/<appId>.bin present under the account-scope
+// blobs prefix (one List call). Empty when none listed or unavailable.
+std::vector<uint32_t> ListLegacyPlaytimeAppIds(uint32_t accountId);
 bool UploadCloudMetadataText(uint32_t accountId, uint32_t appId,
     const char* name, const std::string& content);
 // Queued (thread-safe) variant: serializes on the cloud work queue.

@@ -835,6 +835,41 @@ void TestRetryNativeImportsAfterLogin() {
 }
 
 
+void TestLegacyPlaytimeListSkipsAbsentPulls() {
+  const std::string bin =
+      "{\"Playtime\":\"120\",\"LastPlayed\":\"1700000000\",\"Playtime2wks\":\"30\"}";
+  auto marker = [] {
+    return g_h.storage / "stats" / ".legacy_pt_cloud_v2" / "777";
+  };
+  int pulls = 0;
+  auto setProvider = [&](bool listed) {
+    StatsStore::SetCloudProvider(
+        [](std::unordered_map<uint32_t, std::string>&) { return true; },
+        [](const std::unordered_map<uint32_t, std::string>&) { return true; },
+        nullptr,
+        [&](uint32_t) { ++pulls; return bin; },
+        [listed] { return listed ? std::vector<uint32_t>{777} : std::vector<uint32_t>{}; });
+  };
+
+  BeginTest("legacylist");
+  setProvider(false);
+  SeedApps({777});
+  CHECK0(pulls == 0);  // absent from listing: no per-app cloud GET
+  CHECK0(ReadText(marker()) == "1");  // one empty try burned; retry next seed
+  EndTest();
+
+  BeginTest("legacylist2");
+  pulls = 0;
+  setProvider(true);
+  SeedApps({777});
+  CHECK0(pulls == 1);  // listed: exactly one pull, then recovered
+  CHECK0(ReadText(marker()) == "done");
+  auto snap = Snapshot(777);
+  CHECK0(snap.playtime.minutesForever == 120);
+  EndTest();
+}
+
+
 void TestDiskWriteFailureRetriedOnNextFlush() {
   BeginTest("diskfailretry");
   AppStats st{};
@@ -934,6 +969,7 @@ int main(int argc, char** argv) {
   if (run("TestEligibilityGatesDeliveryNotArchive")) TestEligibilityGatesDeliveryNotArchive();
   if (run("TestRetryNativeImportsAfterLogin")) TestRetryNativeImportsAfterLogin();
   if (run("TestDiskWriteFailureRetriedOnNextFlush")) TestDiskWriteFailureRetriedOnNextFlush();
+  if (run("TestLegacyPlaytimeListSkipsAbsentPulls")) TestLegacyPlaytimeListSkipsAbsentPulls();
   if (run("TestConcurrentMutationsNeverLost")) TestConcurrentMutationsNeverLost();
 
   if (g_failures == 0) { std::printf("stats_store_tests: all tests passed\n"); return 0; }

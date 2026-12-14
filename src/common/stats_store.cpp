@@ -48,6 +48,8 @@ static CloudPushAllFn g_cloudPushAll;
 static CloudPullLegacyFn g_cloudPullLegacy;
 // Reads a single first-format playtime blob (Playtime/<appId>.bin) from the cloud.
 static CloudPullLegacyPlaytimeFn g_cloudPullLegacyPlaytime;
+// Lists appIds with a legacy playtime blob present; null = per-app pulls only.
+static CloudListLegacyPlaytimeFn g_cloudListLegacyPlaytime;
 
 // Cached account blob (appId -> stats JSON). Guarded by g_mutex.
 static std::unordered_map<uint32_t, std::string> g_cloudBlobByApp;
@@ -205,12 +207,14 @@ static std::mutex& g_pushInFlightMutex = *new std::mutex();
 
 void SetCloudProvider(CloudPullAllFn pullAll, CloudPushAllFn pushAll,
                       CloudPullLegacyFn pullLegacy,
-                      CloudPullLegacyPlaytimeFn pullLegacyPlaytime) {
+                      CloudPullLegacyPlaytimeFn pullLegacyPlaytime,
+                      CloudListLegacyPlaytimeFn listLegacyPlaytime) {
     std::lock_guard<std::mutex> lock(g_mutex);
     g_cloudPullAll = std::move(pullAll);
     g_cloudPushAll = std::move(pushAll);
     g_cloudPullLegacy = std::move(pullLegacy);
     g_cloudPullLegacyPlaytime = std::move(pullLegacyPlaytime);
+    g_cloudListLegacyPlaytime = std::move(listLegacyPlaytime);
 }
 
 // Pull account blob into g_cloudBlobByApp. Caller must NOT hold g_mutex.
@@ -2290,9 +2294,11 @@ static void MigrateLegacyPlaytimeBins(const std::vector<uint32_t>& appIds) {
     // Pass 2: cloud copies (the .bin may exist only in the cloud). Per-app guarded:
     // skip apps already recovered, retry the rest. Max-merge prefers higher local/cloud.
     CloudPullLegacyPlaytimeFn pullPt;
+    CloudListLegacyPlaytimeFn listPt;
     {
         std::lock_guard<std::mutex> lock(g_mutex);
         pullPt = g_cloudPullLegacyPlaytime;
+        listPt = g_cloudListLegacyPlaytime;
     }
     if (!pullPt) return;
     ec.clear();   // ec was threaded through pass-1 fs calls; only trust it fresh
@@ -2308,20 +2314,32 @@ static void MigrateLegacyPlaytimeBins(const std::vector<uint32_t>& appIds) {
     // so far (retry next launch). After kMaxTries empties we stop -- the format is
     // frozen, so a missing bin won't appear.
     static const int kMaxTries = 8;
+    // Pending retries first: apps already recovered/exhausted skip all I/O.
+    std::unordered_map<uint32_t, int> pending;
     for (uint32_t appId : appIds) {
         if (appId == 0) continue;
-        fs::path mk = cloudMarkerDir / std::to_string(appId);
+        std::ifstream mf(cloudMarkerDir / std::to_string(appId));
+        if (!mf.good()) { pending[appId] = 0; continue; }
+        std::string s((std::istreambuf_iterator<char>(mf)),
+                      std::istreambuf_iterator<char>());
+        if (s == "done") continue;                  // recovered or exhausted
         int tries = 0;
-        {
-            std::ifstream mf(mk);
-            if (mf.good()) {
-                std::string s((std::istreambuf_iterator<char>(mf)),
-                              std::istreambuf_iterator<char>());
-                if (s == "done") continue;          // recovered or exhausted
-                try { tries = std::stoi(s); } catch (...) {}
-            }
-        }
-        std::string json = pullPt(appId);          // network, off-lock
+        try { tries = std::stoi(s); } catch (...) {}
+        pending[appId] = tries;
+    }
+    // One listing marks every known-absent app without a per-app cloud GET;
+    // absent still burns a try below, exactly like an empty pull.
+    std::unordered_set<uint32_t> listedPt;
+    bool haveList = false;
+    if (listPt && !pending.empty()) {
+        for (uint32_t listedApp : listPt()) listedPt.insert(listedApp);
+        haveList = true;
+    }
+    for (auto& [appId, tries] : pending) {
+        fs::path mk = cloudMarkerDir / std::to_string(appId);
+        std::string json;
+        if (!haveList || listedPt.count(appId))
+            json = pullPt(appId);          // network, off-lock
         if (json.empty()) {
             if (++tries >= kMaxTries)
                 std::ofstream(mk.string(), std::ios::trunc) << "done";  // give up
