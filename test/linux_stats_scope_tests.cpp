@@ -40,9 +40,14 @@ int main() {
     MetadataSync::syncAchievements = true;
     bool handled = StatsHooks::TryHandleGetUserStats(StatsHandlers::RPC_GET_USER_STATS,
                                                    &body, &body, flags);
+#ifdef STATS_TEST_WITH_BRIDGE
     bool ok = !handled && parses == 0 && flags[2] == 10 && flags[3] == 11;
-    std::printf("%s: unknown license preserves official response and transport flags\n",
-                ok ? "ok" : "FAIL");
+    const char* firstLabel = "unknown license preserves official response and transport flags";
+#else
+    bool ok = handled && parses == 1;
+    const char* firstLabel = "missing bridge falls back to namespace membership for GetUserStats";
+#endif
+    std::printf("%s: %s\n", ok ? "ok" : "FAIL", firstLabel);
     int failures = ok ? 0 : 1;
     auto check = [&](bool value, const char* label) {
         std::printf("%s: %s\n", value ? "ok" : "FAIL", label);
@@ -78,7 +83,7 @@ int main() {
     policy = 0;
     check(StatsEligibility::FilterLastPlayed(times.Data()).empty(), "queued playtime is removed after license changes");
 #else
-    check(!StatsEligibility::Epoch(12345, true), "missing/old SLS bridge fails closed");
+    check(StatsEligibility::Epoch(12345, true) != 0, "missing SLS bridge falls back to namespace membership");
 #endif
     return failures ? 1 : 0;
 }

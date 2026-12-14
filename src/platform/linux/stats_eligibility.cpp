@@ -1,24 +1,21 @@
 #include "stats_eligibility.h"
 #include "cloud_intercept.h"
-#include <dlfcn.h>
 
-// dlsym cannot normally see LD_AUDIT objects. SLSsteam redirects this versioned
-// fallback via la_symbind32. Old/missing SLSsteam => official passthrough.
+// LD_AUDIT objects are invisible to dlsym; SLSsteam redirects this weak
+// reference to its implementation via la_symbind when it provides one.
 extern "C" __attribute__((weak, visibility("default")))
-uint64_t slsteam_local_stats_epoch_v1(uint32_t, uint32_t, uint32_t) noexcept { return 0; }
+uint64_t slsteam_local_stats_epoch_v1(uint32_t, uint32_t, uint32_t) noexcept;
 
 namespace StatsEligibility {
 uint64_t Epoch(uint32_t appId, bool refresh) {
     if (!appId || !CloudIntercept::IsNamespaceApp(appId)) return 0;
     const auto account = CloudIntercept::GetAccountId();
     if (!account) return 0;
-    using Query = uint64_t (*)(uint32_t, uint32_t, uint32_t);
-    static const auto query = reinterpret_cast<Query>(
-        dlsym(RTLD_DEFAULT, "slsteam_local_stats_epoch_v1"));
-    // dlsym resolves to our own weak fallback stub when SLSsteam does not
-    // provide the capability (audit namespace is invisible to RTLD_DEFAULT).
-    // Without it, namespace-set membership is the available local evidence.
-    if (!query || query == &slsteam_local_stats_epoch_v1) return 1;
+    using Query = uint64_t (*)(uint32_t, uint32_t, uint32_t) noexcept;
+    static const Query query = &slsteam_local_stats_epoch_v1;
+    // Weak reference unresolved: SLSsteam provides no epoch capability, so
+    // namespace-set membership is the available local evidence.
+    if (!query) return 1;
     return query(appId, account, refresh ? 1 : 0);
 }
 bool IsLocalApp(uint32_t appId) { return Epoch(appId) != 0; }
