@@ -50,8 +50,6 @@ static CloudPullLegacyFn g_cloudPullLegacy;
 static CloudPullLegacyPlaytimeFn g_cloudPullLegacyPlaytime;
 // Lists appIds with a legacy playtime blob present; null = per-app pulls only.
 static CloudListLegacyPlaytimeFn g_cloudListLegacyPlaytime;
-// Lists appIds with a legacy per-app stats blob present; null = per-app pulls only.
-static CloudListLegacyFn g_cloudListLegacy;
 
 // Cached account blob (appId -> stats JSON). Guarded by g_mutex.
 static std::unordered_map<uint32_t, std::string> g_cloudBlobByApp;
@@ -210,15 +208,13 @@ static std::mutex& g_pushInFlightMutex = *new std::mutex();
 void SetCloudProvider(CloudPullAllFn pullAll, CloudPushAllFn pushAll,
                       CloudPullLegacyFn pullLegacy,
                       CloudPullLegacyPlaytimeFn pullLegacyPlaytime,
-                      CloudListLegacyPlaytimeFn listLegacyPlaytime,
-                      CloudListLegacyFn listLegacy) {
+                      CloudListLegacyPlaytimeFn listLegacyPlaytime) {
     std::lock_guard<std::mutex> lock(g_mutex);
     g_cloudPullAll = std::move(pullAll);
     g_cloudPushAll = std::move(pushAll);
     g_cloudPullLegacy = std::move(pullLegacy);
     g_cloudPullLegacyPlaytime = std::move(pullLegacyPlaytime);
     g_cloudListLegacyPlaytime = std::move(listLegacyPlaytime);
-    g_cloudListLegacy = std::move(listLegacy);
 }
 
 // Pull account blob into g_cloudBlobByApp. Caller must NOT hold g_mutex.
@@ -2158,40 +2154,65 @@ void ResetStats(uint32_t appId) {
 // Migrate legacy per-app blobs into the consolidated account blob.
 static void MigrateLegacyBlobs(const std::vector<uint32_t>& appIds) {
     CloudPullLegacyFn pullLegacy;
-    CloudListLegacyFn listLegacy;
     std::vector<uint32_t> missing;
     {
         std::lock_guard<std::mutex> lock(g_mutex);
         if (!g_cloudPullLegacy) return;
         pullLegacy = g_cloudPullLegacy;
-        listLegacy = g_cloudListLegacy;
         for (uint32_t appId : appIds) {
             if (appId == 0) continue;
             if (g_cloudBlobByApp.find(appId) == g_cloudBlobByApp.end())
                 missing.push_back(appId);
         }
     }
-    // One listing replaces a per-app cloud GET for every known-absent app;
-    // a failed listing just defers the migration to the next seed.
-    if (listLegacy && !missing.empty()) {
-        std::unordered_set<uint32_t> present;
-        for (uint32_t listedApp : listLegacy()) present.insert(listedApp);
-        missing.erase(std::remove_if(missing.begin(), missing.end(),
-                                     [&](uint32_t id) { return !present.count(id); }),
-                      missing.end());
+    if (missing.empty()) return;
+    // Per-app done/tries markers, same ladder as the legacy playtime pass:
+    // the per-app format is frozen, so an absent blob will never appear --
+    // without markers every boot pays a serial cloud GET per missing app.
+    // A root List was tried and measured at ~95s on Drive (recursive walk);
+    // markers bound the cost to kMaxTries boots instead. Marker contents:
+    // "done" = recovered or exhausted; a number = empty pulls so far.
+    fs::path markerDir = FileUtil::Utf8ToPath(g_storageRoot) / ".legacy_blobs_v1";
+    std::error_code ec;
+    fs::create_directories(markerDir, ec);
+    if (ec) {
+        LOG("[Stats] legacy blob marker dir unavailable (%s); skipping migration",
+            ec.message().c_str());
+        return;
     }
+    static const int kMaxTries = 8;
     for (uint32_t appId : missing) {
+        fs::path mk = markerDir / std::to_string(appId);
+        int tries = 0;
+        {
+            std::ifstream mf(mk);
+            if (mf.good()) {
+                std::string s((std::istreambuf_iterator<char>(mf)),
+                              std::istreambuf_iterator<char>());
+                if (s == "done") continue;          // recovered or exhausted
+                try { tries = std::stoi(s); } catch (...) {}
+            }
+        }
         std::string legacy = pullLegacy(appId);   // network, off-lock
-        if (legacy.empty()) continue;
         AppStats parsed;
-        if (!ParseAppStatsJson(legacy, parsed)) continue;
-        std::lock_guard<std::mutex> lock(g_mutex);
-        // Re-check: another path may have populated it while we were off-lock.
-        if (g_cloudBlobByApp.find(appId) != g_cloudBlobByApp.end()) continue;
-        g_cloudBlobByApp[appId] = legacy;
-        MarkAccountBlobDirtyLocked();
-        LOG("[Stats] Migrated legacy per-app blob for app %u (forever=%u)",
-            appId, parsed.playtime.minutesForever);
+        if (legacy.empty() || !ParseAppStatsJson(legacy, parsed)) {
+            if (++tries >= kMaxTries)
+                std::ofstream(mk.string(), std::ios::trunc) << "done";  // give up
+            else
+                std::ofstream(mk.string(), std::ios::trunc) << tries;   // retry next seed
+            continue;
+        }
+        {
+            std::lock_guard<std::mutex> lock(g_mutex);
+            // Re-check: another path may have populated it while we were off-lock.
+            if (g_cloudBlobByApp.find(appId) == g_cloudBlobByApp.end()) {
+                g_cloudBlobByApp[appId] = legacy;
+                MarkAccountBlobDirtyLocked();
+                LOG("[Stats] Migrated legacy per-app blob for app %u (forever=%u)",
+                    appId, parsed.playtime.minutesForever);
+            }
+        }
+        std::ofstream(mk.string(), std::ios::trunc) << "done";          // recovered
     }
 }
 
