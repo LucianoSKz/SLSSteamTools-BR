@@ -162,7 +162,22 @@ static void QueueWriteLocked(uint32_t appId, AppStats stats, bool pushCloud,
     uint64_t gen = 0;
     auto git = g_dirtyGeneration.find(appId);
     if (git != g_dirtyGeneration.end()) gen = git->second;
-    g_pendingWrites[appId].push_back(PendingWrite{
+    auto& queue = g_pendingWrites[appId];
+    // Coalesce on enqueue: a burst of Set* calls queues full AppStats copies,
+    // which only the next drain would collapse. Replacing same-kind entries in
+    // place keeps the queue bounded. clearDirty is part of the key so a queued
+    // clear intent is never swapped out for a plain snapshot.
+    for (auto& item : queue) {
+        if (item.pushCloud == pushCloud && item.bypassDiskMerge == bypassDiskMerge &&
+            item.clearDirty == clearDirty) {
+            item.stats = std::move(stats);
+            item.dirtyGen = gen;
+            item.accountId = g_diskAccountId;
+            item.seq = ++g_enqueueSeq;
+            return;
+        }
+    }
+    queue.push_back(PendingWrite{
         std::move(stats), pushCloud, bypassDiskMerge, gen, clearDirty, g_diskAccountId,
         ++g_enqueueSeq});
 }
@@ -1836,6 +1851,12 @@ static void DrainPendingWrites(uint32_t appId) {
             batch = std::move(kept);
         }
         if (batch.empty()) continue;
+        // A coalesced entry keeps its original slot but carries the newest seq,
+        // so the batch can be out of enqueue order. Sort so the per-app seq
+        // guard (skip items not newer than the last write) never drops a newer
+        // tuple that merely appeared earlier in the queue.
+        std::sort(batch.begin(), batch.end(),
+                  [](const PendingWrite& a, const PendingWrite& b) { return a.seq < b.seq; });
 
         std::mutex& wm = WriteMutexFor(appId);
         std::lock_guard<std::mutex> wlock(wm);
