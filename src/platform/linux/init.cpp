@@ -573,23 +573,29 @@ static uintptr_t ResolveModule(uintptr_t addr, char* nameOut, size_t nameCap)
     return found;
 }
 
-// Recover the call chain on stripped, fomit-frame-pointer i386 code: EBP-chaining is
+// Recover the call chain on stripped, fomit-frame-pointer x86 code: BP-chaining is
 // unreliable, so also scan the stack for words pointing into steamclient.so's .text.
 static void ManualBacktrace(void* ctx)
 {
-#if defined(__i386__)
+#if defined(__i386__) || defined(__x86_64__)
     ucontext_t* uc = static_cast<ucontext_t*>(ctx);
+#if defined(__i386__)
     uintptr_t ip  = (uintptr_t)uc->uc_mcontext.gregs[14]; // REG_EIP
     uintptr_t ebp = (uintptr_t)uc->uc_mcontext.gregs[6];  // REG_EBP
     uintptr_t esp = (uintptr_t)uc->uc_mcontext.gregs[7];  // REG_ESP
+#else
+    uintptr_t ip  = (uintptr_t)uc->uc_mcontext.gregs[16]; // REG_RIP
+    uintptr_t ebp = (uintptr_t)uc->uc_mcontext.gregs[10]; // REG_RBP
+    uintptr_t esp = (uintptr_t)uc->uc_mcontext.gregs[15]; // REG_RSP
+#endif
     WriteFrame(ip); // frame 0 = faulting instruction
 
-    // Pass 1: EBP chain (works when frame pointers are present).
-    const char* h1 = "[CR]  -- ebp chain --\n";
+    // Pass 1: BP chain (works when frame pointers are present).
+    const char* h1 = "[CR]  -- bp chain --\n";
     if (g_debugFd >= 0) write(g_debugFd, h1, strlen(h1));
     uintptr_t prev = 0, bp = ebp;
     for (int depth = 0; depth < 32; ++depth) {
-        if (bp < 0x1000 || (bp & 3) || bp <= prev) break;
+        if (bp < 0x1000 || (bp & (sizeof(uintptr_t) - 1)) || bp <= prev) break;
         uintptr_t* fp = (uintptr_t*)bp;
         uintptr_t ret = fp[1];
         if (ret < 0x1000) break;
@@ -604,7 +610,7 @@ static void ManualBacktrace(void* ctx)
         if (g_debugFd >= 0) write(g_debugFd, h2, strlen(h2));
         uintptr_t scanEnd = esp + 0x4000; // 16KB window up the stack
         int printed = 0;
-        for (uintptr_t s = esp & ~3u; s < scanEnd && printed < 48; s += 4) {
+        for (uintptr_t s = esp & ~(sizeof(uintptr_t) - 1); s < scanEnd && printed < 48; s += sizeof(uintptr_t)) {
             uintptr_t w = *(uintptr_t*)s;
             if (w >= lo && w < hi) { WriteFrame(w); ++printed; }
         }
