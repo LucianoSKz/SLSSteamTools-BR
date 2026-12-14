@@ -35,6 +35,20 @@ jobs:
           sudo apt-get install -y -qq shellcheck
           shellcheck -S style scripts/*.sh test/*.sh
 
+  sanitizer:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v5
+      - name: Configure (ASAN + UBSAN)
+        run: cmake -S . -B build_asan -DCMAKE_BUILD_TYPE=Debug -DCMAKE_CXX_FLAGS="-fsanitize=address,undefined -g" -DCMAKE_C_FLAGS="-fsanitize=address,undefined -g" -DCMAKE_EXE_LINKER_FLAGS="-fsanitize=address,undefined"
+      - name: Build
+        run: cmake --build build_asan -j"$(nproc)"
+      # vtable_hook_tests scans its own image; ASAN redzones make the scan
+      # itself trap. Excluded until the scan is range-based under ASAN.
+      - name: Test
+        run: ASAN_OPTIONS=detect_leaks=0 UBSAN_OPTIONS=print_stacktrace=1:halt_on_error=1 ctest --test-dir build_asan --output-on-failure -E '^vtable_hook_tests$'
+
   coverage:
     runs-on: ubuntu-22.04
     timeout-minutes: 30
