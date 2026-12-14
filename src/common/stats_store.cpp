@@ -117,9 +117,70 @@ static std::atomic<bool> g_seedDone{false};
 static std::mutex g_seedMutex;
 static std::condition_variable g_seedCv;
 
-// Persist to disk; pushCloud=false writes locally only (used by startup reconcile).
+// Persist to disk + cache the cloud JSON; pushCloud=false writes locally only
+// (used by startup reconcile). Called WITHOUT g_mutex held (per-app write
+// mutex only): it does file and JSON I/O, which must not stall game-facing
+// store calls. `acct` is the account the snapshot was taken under.
 static void WriteAppStats(uint32_t appId, const AppStats& stats, bool pushCloud,
-                          bool bypassDiskMerge = false);
+                          bool bypassDiskMerge, uint32_t acct);
+// Caller holds g_mutex (seed/reconcile under the lock): enqueues the write
+// instead of fsyncing under the lock. Defined below near LoadAppStats.
+static bool LoadAppStatsLocked(uint32_t appId, AppStats& out);
+
+// One pending disk write per app, queued under g_mutex by the mutators and
+// drained off-lock by FlushPendingWriteLocked callers. A FIFO queue keeps every
+// snapshot durable in order and bounds any single write to its own payload.
+// g_mutex.
+struct PendingWrite {
+    AppStats stats;
+    bool pushCloud;
+    bool bypassDiskMerge;
+    uint64_t dirtyGen;   // g_dirtyGeneration[appId] at enqueue
+    bool clearDirty;     // clear g_dirty[appId] after a successful write (EndSession et al.)
+    uint32_t accountId;  // account the snapshot belongs to; dropped if stale
+    uint64_t seq;        // enqueue order (g_mutex); a stale seq never overwrites a newer write
+};
+static std::unordered_map<uint32_t, std::vector<PendingWrite>> g_pendingWrites;
+static uint64_t g_enqueueSeq = 0;   // g_mutex; QueueWriteLocked assigns ++seq in enqueue order
+// Newest seq actually written per app (g_writeMutex). Two concurrent drains
+// can dequeue out of order; the per-app mutex alone does not fix that, so a
+// drain skips any item whose seq is not newer than the last write. g_writeMutex.
+static std::unordered_map<uint32_t, uint64_t> g_lastWrittenSeq;
+// Monotonic per-app generation, bumped by every cache mutation. A concurrent
+// Set* can land while a write is in flight; comparing generations (either
+// side) keeps a stale snapshot from clearing newer dirty state. g_mutex.
+static std::unordered_map<uint32_t, uint64_t> g_dirtyGeneration;
+// Per-app write serializability: two off-lock writers for the same app (e.g. a
+// deferred GetOrCreate write racing a save) cannot reorder. Distinct apps
+// never block each other.
+static std::mutex g_writeMutex;
+static std::unordered_map<uint32_t, std::unique_ptr<std::mutex>> g_writeMutexByApp;
+
+// Enqueue a write of a snapshot already taken under g_mutex. Caller holds g_mutex.
+static void QueueWriteLocked(uint32_t appId, AppStats stats, bool pushCloud,
+                             bool bypassDiskMerge, bool clearDirty = false) {
+    uint64_t gen = 0;
+    auto git = g_dirtyGeneration.find(appId);
+    if (git != g_dirtyGeneration.end()) gen = git->second;
+    g_pendingWrites[appId].push_back(PendingWrite{
+        std::move(stats), pushCloud, bypassDiskMerge, gen, clearDirty, g_diskAccountId,
+        ++g_enqueueSeq});
+}
+
+// Bump the mutation generation. Caller holds g_mutex.
+static void BumpGenerationLocked(uint32_t appId) {
+    ++g_dirtyGeneration[appId];
+}
+
+// Drain queued writes for one app. Must be called WITHOUT g_mutex held; brief
+// g_mutex re-entry only re-validates the account snapshot and the dirty state.
+static std::mutex& WriteMutexFor(uint32_t appId) {
+    std::lock_guard<std::mutex> lock(g_writeMutex);
+    auto& slot = g_writeMutexByApp[appId];
+    if (!slot) slot = std::make_unique<std::mutex>();
+    return *slot;
+}
+static void DrainPendingWrites(uint32_t appId);
 
 // allowShrink: migration repair can lower double-counted buckets.
 static void RecomputePlaytimeTotals(PlaytimeData& pt, bool allowShrink = false);
@@ -519,14 +580,14 @@ static void ReconcileLocalConfig(const std::string& steamPath) {
 
             auto cacheIt = g_cache.find(appId);
             if (cacheIt == g_cache.end()) {
-                LoadAppStats(appId, g_cache[appId]);
+                LoadAppStatsLocked(appId, g_cache[appId]);
                 cacheIt = g_cache.find(appId);
             } else if (g_diskLoadPending.count(appId)) {
                 // A cached-but-hollow entry from a pre-login access (before the
                 // account was resolved) never loaded its on-disk playtime. The
                 // shortfall math below would treat real playtime as zero and
                 // double-count it. Reload from disk now that the account is known.
-                if (LoadAppStats(appId, cacheIt->second))
+                if (LoadAppStatsLocked(appId, cacheIt->second))
                     g_diskLoadPending.erase(appId);
             }
             AppStats& stats = cacheIt->second;
@@ -590,7 +651,7 @@ static void ReconcileLocalConfig(const std::string& steamPath) {
 
             RecomputePlaytimeTotals(stats.playtime, /*allowShrink=*/true);
 
-            WriteAppStats(appId, stats, false, /*bypassDiskMerge=*/true);
+            QueueWriteLocked(appId, stats, /*pushCloud=*/false, /*bypassDiskMerge=*/true);
             reconciled++;
             return true;
         });
@@ -692,6 +753,19 @@ bool ResetForAccountSwitch(uint32_t newAccountId) {
     for (uint32_t appId : activeApps)
         EndSessionLocked(appId);
 
+    // Drain queued writes (fsync off-lock) so the outgoing blob snapshot below
+    // includes session-end updates. g_diskAccountId is still the old account,
+    // so the drained items are not dropped as stale.
+    {
+        std::vector<uint32_t> drainApps;
+        drainApps.reserve(g_pendingWrites.size());
+        for (const auto& [pendingApp, queue] : g_pendingWrites)
+            if (!queue.empty()) drainApps.push_back(pendingApp);
+        lock.unlock();
+        for (uint32_t appId : drainApps) DrainPendingWrites(appId);
+        lock.lock();
+    }
+
     // Push the old account's blob synchronously before clearing state.
     // g_accountIdProvider already returns newAccountId, so bypass the normal
     // push path and use the old account ID directly.
@@ -720,6 +794,12 @@ bool ResetForAccountSwitch(uint32_t newAccountId) {
     g_cloudBlobByApp.clear();
     g_cloudBlobMerged.clear();
     g_dirty.clear();
+    g_dirtyGeneration.clear();
+    g_pendingWrites.clear();
+    {
+        std::lock_guard<std::mutex> wlock(g_writeMutex);
+        g_lastWrittenSeq.clear();
+    }
     g_activeSessions.clear();
     g_carrySeconds.clear();
     g_resetApps.clear();
@@ -741,6 +821,12 @@ void ResetForTesting() {
     g_cloudBlobByApp.clear();
     g_cloudBlobMerged.clear();
     g_dirty.clear();
+    g_dirtyGeneration.clear();
+    g_pendingWrites.clear();
+    {
+        std::lock_guard<std::mutex> wlock(g_writeMutex);
+        g_lastWrittenSeq.clear();
+    }
     g_activeSessions.clear();
     g_carrySeconds.clear();
     g_resetApps.clear();
@@ -1554,9 +1640,14 @@ static bool MergeCloudBlobLocked(uint32_t appId, AppStats& out, bool haveLocal) 
     return true;
 }
 
-bool LoadAppStats(uint32_t appId, AppStats& out) {
-    if (g_diskAccountId == 0) return false;   // no account yet; skip disk I/O
-    std::string path = StatsPath(appId);
+// Disk read + cloud merge into the caller-owned `out`. Call WITHOUT g_mutex
+// held: only the cloud-merge consult is brief-locked; the merged snapshot is
+// persisted off-lock. `acct`/`root` are the snapshot's.
+static bool LoadAppStatsImpl(uint32_t appId, AppStats& out, uint32_t acct,
+                             const std::string& root) {
+    if (acct == 0) return false;   // no account yet; skip disk I/O
+    std::string dir = root + "/" + std::to_string(acct);
+    std::string path = dir + "/" + std::to_string(appId) + ".json";
     bool haveLocal = false;
 
     std::ifstream f(path);
@@ -1570,15 +1661,20 @@ bool LoadAppStats(uint32_t appId, AppStats& out) {
 
     // Consult the cached account blob (pulled once by SeedApps/RefreshFromCloud).
     // No per-app network read -- the whole account blob was fetched in one shot.
-    if (MergeCloudBlobLocked(appId, out, haveLocal)) {
+    bool mergedCloud = false;
+    {
+        std::lock_guard<std::mutex> lock(g_mutex);
+        mergedCloud = MergeCloudBlobLocked(appId, out, haveLocal);
+    }
+    if (mergedCloud) {
         haveLocal = true;
-        WriteAppStats(appId, out, false);
+        WriteAppStats(appId, out, false, /*bypassDiskMerge=*/false, acct);
     }
 
     if (!haveLocal) return false;
 
     // Load schema blob if exists (separate binary sidecar).
-    std::string schemaPath = SchemaPath(appId);
+    std::string schemaPath = dir + "/schemas/" + std::to_string(appId) + ".bin";
     std::ifstream sf(schemaPath, std::ios::binary);
     if (sf.good()) {
         out.schema.assign(std::istreambuf_iterator<char>(sf),
@@ -1587,15 +1683,67 @@ bool LoadAppStats(uint32_t appId, AppStats& out) {
     return true;
 }
 
+bool LoadAppStats(uint32_t appId, AppStats& out) {
+    uint32_t acct;
+    std::string root;
+    {
+        std::lock_guard<std::mutex> lock(g_mutex);
+        acct = g_diskAccountId;
+        root = g_storageRoot;
+    }
+    return LoadAppStatsImpl(appId, out, acct, root);
+}
+
+// Caller holds g_mutex: the queue-out is enqueued (not written), so the fsync
+// still leaves the lock on the next drain. Disk reads stay under the lock
+// only on this legacy seed path; ReconcileLocalConfig/GetOrCreateLocked are
+// the remaining holders.
+static bool LoadAppStatsLocked(uint32_t appId, AppStats& out) {
+    if (g_diskAccountId == 0) return false;
+    AppStats tmp = out;
+    bool haveLocal = false;
+    std::string dir = g_storageRoot + "/" + std::to_string(g_diskAccountId);
+    std::string path = dir + "/" + std::to_string(appId) + ".json";
+    std::ifstream f(path);
+    if (f.good()) {
+        std::string local((std::istreambuf_iterator<char>(f)),
+                          std::istreambuf_iterator<char>());
+        f.close();
+        if (!local.empty() && ParseAppStatsJson(local, tmp))
+            haveLocal = true;
+    }
+    if (MergeCloudBlobLocked(appId, tmp, haveLocal)) {
+        haveLocal = true;
+        QueueWriteLocked(appId, tmp, /*pushCloud=*/false, /*bypassDiskMerge=*/false);
+    }
+    if (!haveLocal) return false;
+    std::string schemaPath = dir + "/schemas/" + std::to_string(appId) + ".bin";
+    std::ifstream sf(schemaPath, std::ios::binary);
+    if (sf.good()) {
+        tmp.schema.assign(std::istreambuf_iterator<char>(sf),
+                          std::istreambuf_iterator<char>());
+    }
+    out = std::move(tmp);
+    return true;
+}
+
 // Persist locally and, when pushCloud, queue a cloud upload. Reconcile writes
 // locally only; the cloud is written on session end, when playtime accrues.
+// Called WITHOUT g_mutex held (per-app write mutex only): file/JSON I/O must
+// not stall game-facing calls. `acct` is the snapshot's account.
 static void WriteAppStats(uint32_t appId, const AppStats& stats, bool pushCloud,
-                          bool bypassDiskMerge) {
+                          bool bypassDiskMerge, uint32_t acct) {
     // Private archive persistence is NOT delivery to Steam. Keep migrations
     // durable even while license evidence is unavailable; capture/delivery
     // gates prevent this history from overriding an official game's stats.
-    if (g_diskAccountId == 0) return;   // no account yet; skip disk I/O
-    std::string path = StatsPath(appId);
+    std::string root;
+    {
+        std::lock_guard<std::mutex> lock(g_mutex);
+        root = g_storageRoot;
+    }
+    if (acct == 0) return;   // no account yet; skip disk I/O
+    std::string dir = root + "/" + std::to_string(acct);
+    std::string path = dir + "/" + std::to_string(appId) + ".json";
 
     // Max-merge on-disk playtime so partial writes never regress minutes.
     // bypassDiskMerge: migration repair needs to shrink a bucket.
@@ -1615,10 +1763,15 @@ static void WriteAppStats(uint32_t appId, const AppStats& stats, bool pushCloud,
     // Max-merge the cached cloud playtime so an achievement-path push carrying
     // empty playtime can't regress account-wide minutes. Skipped on bypassDiskMerge.
     if (pushCloud && !bypassDiskMerge) {
-        auto it = g_cloudBlobByApp.find(appId);
-        if (it != g_cloudBlobByApp.end() && !it->second.empty()) {
+        std::string cloudJson;
+        {
+            std::lock_guard<std::mutex> lock(g_mutex);
+            auto it = g_cloudBlobByApp.find(appId);
+            if (it != g_cloudBlobByApp.end()) cloudJson = it->second;
+        }
+        if (!cloudJson.empty()) {
             AppStats cloudPrior;
-            if (ParseAppStatsJson(it->second, cloudPrior))
+            if (ParseAppStatsJson(cloudJson, cloudPrior))
                 MergePlaytime(merged.playtime, cloudPrior.playtime);
         }
     }
@@ -1629,7 +1782,7 @@ static void WriteAppStats(uint32_t appId, const AppStats& stats, bool pushCloud,
         LOG("[Stats] WriteAppStats app %u: failed to write %s", appId, path.c_str());
 
     if (!merged.schema.empty()) {
-        std::string schemaPath = SchemaPath(appId);
+        std::string schemaPath = dir + "/schemas/" + std::to_string(appId) + ".bin";
         if (!FileUtil::AtomicWriteBinary(schemaPath, merged.schema.data(),
                                          merged.schema.size()))
             LOG("[Stats] WriteAppStats app %u: failed to write schema %s",
@@ -1638,8 +1791,77 @@ static void WriteAppStats(uint32_t appId, const AppStats& stats, bool pushCloud,
 
     if (pushCloud) {
         // Flag account blob for coalesced push.
+        std::lock_guard<std::mutex> lock(g_mutex);
         g_cloudBlobByApp[appId] = json;
         MarkAccountBlobDirtyLocked();
+    }
+}
+
+// Drain this app's queued writes off g_mutex. Per-app mutex serializes two
+// drains for the same app (deferred GetOrCreate write vs. a direct save), but
+// lock acquisition order need not match dequeue order, so each item also
+// carries an enqueue seq: an item whose seq is not newer than the last write
+// for the app is skipped instead of overwriting fresher data. Within one
+// batch only the newest item per (pushCloud, bypassDiskMerge) tuple is
+// written; clearDirty is OR-merged across the tuple (the kept item's
+// generation check still gates the actual clear). A snapshot queued for
+// account N is dropped once the disk account has moved on.
+static void DrainPendingWrites(uint32_t appId) {
+    for (;;) {
+        std::vector<PendingWrite> batch;
+        {
+            std::lock_guard<std::mutex> lock(g_mutex);
+            auto qit = g_pendingWrites.find(appId);
+            if (qit == g_pendingWrites.end() || qit->second.empty()) return;
+            batch = std::move(qit->second);
+            g_pendingWrites.erase(qit);
+            std::vector<PendingWrite> kept;
+            kept.reserve(batch.size());
+            for (auto& item : batch) {
+                if (item.accountId != g_diskAccountId) continue;   // stale snapshot
+                bool merged = false;
+                for (auto& k : kept) {
+                    if (k.pushCloud == item.pushCloud &&
+                        k.bypassDiskMerge == item.bypassDiskMerge) {
+                        k.stats = std::move(item.stats);
+                        k.dirtyGen = item.dirtyGen;
+                        k.seq = item.seq;
+                        k.clearDirty = k.clearDirty || item.clearDirty;
+                        merged = true;
+                        break;
+                    }
+                }
+                if (!merged) kept.push_back(std::move(item));
+            }
+            batch = std::move(kept);
+        }
+        if (batch.empty()) continue;
+
+        std::mutex& wm = WriteMutexFor(appId);
+        std::lock_guard<std::mutex> wlock(wm);
+        for (auto& item : batch) {
+            bool fresh = false;
+            {
+                std::lock_guard<std::mutex> lock(g_writeMutex);
+                uint64_t& last = g_lastWrittenSeq[appId];
+                if (item.seq > last) {
+                    last = item.seq;
+                    fresh = true;
+                }
+            }
+            if (!fresh) continue;   // a newer snapshot already landed
+            WriteAppStats(appId, item.stats, item.pushCloud, item.bypassDiskMerge,
+                          item.accountId);
+
+            // Only clear dirty when no mutation landed after the snapshot.
+            if (item.clearDirty && item.dirtyGen != 0) {
+                std::lock_guard<std::mutex> lock(g_mutex);
+                uint64_t cur = 0;
+                auto git = g_dirtyGeneration.find(appId);
+                if (git != g_dirtyGeneration.end()) cur = git->second;
+                if (cur == item.dirtyGen) g_dirty[appId] = false;
+            }
+        }
     }
 }
 
@@ -1714,7 +1936,13 @@ static void PushAccountBlobIfDirty() {
 }
 
 void SaveAppStats(uint32_t appId, const AppStats& stats) {
-    WriteAppStats(appId, stats, true);
+    AppStats copy = stats;   // caller-owned snapshot; copied before locking
+    {
+        std::lock_guard<std::mutex> lock(g_mutex);
+        QueueWriteLocked(appId, std::move(copy), /*pushCloud=*/true,
+                         /*bypassDiskMerge=*/false);
+    }
+    DrainPendingWrites(appId);
 }
 
 // Import native stats if absent. Retries until accountId is ready. Caller holds mutex.
@@ -1756,7 +1984,8 @@ static void EnsureNativeImportLocked(uint32_t appId, AppStats& stats) {
         if (merged || schemaAdopted) {
             stats.crcStats = ComputeCrcLocked(stats);
             g_dirty[appId] = true;
-            SaveAppStats(appId, stats);
+    BumpGenerationLocked(appId);
+            QueueWriteLocked(appId, stats, /*pushCloud=*/true, /*bypassDiskMerge=*/false);
         }
     }
 }
@@ -1794,16 +2023,19 @@ void CaptureNativeUnlocksFrom(uint32_t appId, uint32_t nativeAppId) {
         if (ReimportNativeStatsLocked(appId, stats, nativeAppId)) {
             size_t afterCount = CountUnlockedAchievements(stats.achievements);
             g_dirty[appId] = true;
-            SaveAppStats(appId, stats);   // updates account blob + dirty flag
-            g_dirty[appId] = false;
+            BumpGenerationLocked(appId);
+            QueueWriteLocked(appId, stats, /*pushCloud=*/true, /*bypassDiskMerge=*/false,
+                             /*clearDirty=*/true);
             changed = true;
             LOG("[Stats] Captured native unlocks for app %u from native app %u "
                 "(crc=%u) %zu->%zu unlocked",
                 appId, nativeAppId, stats.crcStats, beforeCount, afterCount);
         }
     }
+    if (!changed) return;
+    DrainPendingWrites(appId);   // fsync off-lock
     // A genuine unlock just landed -- push the account blob now (off-lock).
-    if (changed) PushAccountBlobIfDirty();
+    PushAccountBlobIfDirty();
 }
 
 // Caller MUST hold g_mutex.
@@ -1813,7 +2045,7 @@ static AppStats& GetOrCreateLocked(uint32_t appId) {
         // A hollow entry created pre-login: now that the account is known, load
         // the real on-disk stats into it before anything reads/merges it.
         if (g_diskLoadPending.count(appId) && g_diskAccountId != 0) {
-            if (LoadAppStats(appId, it->second))
+            if (LoadAppStatsLocked(appId, it->second))
                 g_diskLoadPending.erase(appId);
         }
         // Late-merge cloud blob if not yet absorbed this fetch cycle.
@@ -1821,7 +2053,8 @@ static AppStats& GetOrCreateLocked(uint32_t appId) {
             uint32_t crcBefore = it->second.crcStats;
             if (MergeCloudBlobLocked(appId, it->second, /*haveLocal=*/true)) {
                 it->second.crcStats = ComputeCrcLocked(it->second);
-                WriteAppStats(appId, it->second, false);
+                QueueWriteLocked(appId, it->second, /*pushCloud=*/false,
+                                 /*bypassDiskMerge=*/false);
                 if (it->second.crcStats != crcBefore)
                     LOG("[Stats] Late-merged app %u from cloud blob (%zu ach block(s), schema=%zu)",
                         appId, it->second.achievements.size(), it->second.schema.size());
@@ -1834,7 +2067,7 @@ static AppStats& GetOrCreateLocked(uint32_t appId) {
     }
 
     AppStats& stats = g_cache[appId];
-    bool loaded = LoadAppStats(appId, stats);
+    bool loaded = LoadAppStatsLocked(appId, stats);
     if (!loaded) {
         stats.crcStats = 0;
         stats.playtime = {};
@@ -1855,23 +2088,33 @@ AppStats& GetOrCreate(uint32_t appId) {
     return GetOrCreateLocked(appId);
 }
 
-// Thread-safe copy under the lock for read handlers.
+// Thread-safe copy under the lock for read handlers. The seed's queued
+// writes drain after the copy, off-lock.
 AppStats Snapshot(uint32_t appId) {
-    std::lock_guard<std::mutex> lock(g_mutex);
-    return GetOrCreateLocked(appId);
+    AppStats out;
+    {
+        std::lock_guard<std::mutex> lock(g_mutex);
+        out = GetOrCreateLocked(appId);
+    }
+    DrainPendingWrites(appId);
+    return out;
 }
 
 // Clears stats/achievements only (playtime/schema survive).
 void ResetStats(uint32_t appId) {
-    std::lock_guard<std::mutex> lock(g_mutex);
-    AppStats& stats = GetOrCreateLocked(appId);
-    stats.stats.clear();
-    stats.achievements.clear();
-    stats.crcStats = 0;
-    g_dirty[appId] = true;
-    g_resetApps.insert(appId);
-    WriteAppStats(appId, stats, /*pushCloud=*/true);
-    g_dirty[appId] = false;
+    {
+        std::lock_guard<std::mutex> lock(g_mutex);
+        AppStats& stats = GetOrCreateLocked(appId);
+        stats.stats.clear();
+        stats.achievements.clear();
+        stats.crcStats = 0;
+        g_dirty[appId] = true;
+    BumpGenerationLocked(appId);
+        g_resetApps.insert(appId);
+        QueueWriteLocked(appId, stats, /*pushCloud=*/true, /*bypassDiskMerge=*/false,
+                         /*clearDirty=*/true);
+    }
+    DrainPendingWrites(appId);   // fsync off-lock
 }
 
 // Migrate legacy per-app blobs into the consolidated account blob.
@@ -1958,10 +2201,12 @@ static void ApplyLegacyPlaytime(uint32_t appId, uint32_t mins,
         stats.playtime.lastPlayedTime = lastPlayed;
     RecomputePlaytimeTotals(stats.playtime, /*allowShrink=*/true);
     g_dirty[appId] = true;
+    BumpGenerationLocked(appId);
     // bypassDiskMerge: this write must be allowed to shrink __migrated_localconfig.
-    WriteAppStats(appId, stats, true, /*bypassDiskMerge=*/true);
+    QueueWriteLocked(appId, stats, /*pushCloud=*/true, /*bypassDiskMerge=*/true);
     LOG("[Stats] Migrated legacy playtime app %u: .bin=%u, other=%llu -> +%u (forever now %u)",
         appId, mins, (unsigned long long)otherTotal, shortfall, stats.playtime.minutesForever);
+    // lock_guard releases on exit; drain happens in FlushAll/EndSession.
 }
 
 // Migrate 2.2.x Playtime/*.bin format. Done-marker prevents reruns.
@@ -2112,6 +2357,9 @@ void SeedApps(const std::vector<uint32_t>& appIds) {
                 ExportNativeStats(appId, it->second);
         }
     }
+    // Drain every write queued during seeding (fsync off-lock, per app).
+    for (uint32_t appId : appIds)
+        if (appId) DrainPendingWrites(appId);
     // SeedApps also materializes imported native stats; flush the account blob
     // once so newly-seeded local stats reach the cloud.
     PushAccountBlobIfDirty();
@@ -2158,6 +2406,7 @@ void RetryNativeImportsAfterLogin() {
 
     const std::string kPrefix = "UserGameStatsSchema_";
     int considered = 0, imported = 0;
+    std::vector<uint32_t> consideredApps;
     for (const auto& entry : fs::directory_iterator(statsDir, ec)) {
         if (ec) break;
         if (!entry.is_regular_file(ec)) continue;
@@ -2177,15 +2426,19 @@ void RetryNativeImportsAfterLogin() {
         if (!numeric || appId == 0) continue;
         if (!g_isNamespaceApp(appId) || !IsEligible(appId)) continue;
         ++considered;
+        consideredApps.push_back(appId);
         // Sample emptiness before/after the import under one lock hold so only an
         // empty->populated transition counts as a genuine new import.
-        std::lock_guard<std::mutex> lock(g_mutex);
-        auto preIt = g_cache.find(appId);
-        bool hadData = preIt != g_cache.end() &&
-                       (!preIt->second.stats.empty() || !preIt->second.schema.empty());
-        AppStats& s = GetOrCreateLocked(appId);
-        bool hasData = !s.stats.empty() || !s.schema.empty();
-        if (!hadData && hasData) ++imported;
+        {
+            std::lock_guard<std::mutex> lock(g_mutex);
+            auto preIt = g_cache.find(appId);
+            bool hadData = preIt != g_cache.end() &&
+                           (!preIt->second.stats.empty() || !preIt->second.schema.empty());
+            AppStats& s = GetOrCreateLocked(appId);
+            bool hasData = !s.stats.empty() || !s.schema.empty();
+            if (!hadData && hasData) ++imported;
+        }
+        DrainPendingWrites(appId);   // fsync off-lock
     }
     LOG("[Stats] RetryNativeImports: considered %d namespace app(s) with schema, %d have data",
         considered, imported);
@@ -2200,7 +2453,7 @@ std::vector<uint32_t> RefreshFromCloud(const std::vector<uint32_t>& appIds) {
     for (uint32_t appId : appIds) {
         if (appId == 0 || !IsEligible(appId)) continue;
 
-        std::lock_guard<std::mutex> lock(g_mutex);
+        std::unique_lock<std::mutex> lock(g_mutex);
         if (g_resetApps.count(appId)) continue;
         AppStats cloudStats;
         std::string cloud = CloudJsonForAppLocked(appId);
@@ -2233,7 +2486,7 @@ std::vector<uint32_t> RefreshFromCloud(const std::vector<uint32_t>& appIds) {
             // changed or it stops matching what we serve.
             if (achChanged || statChanged)
                 cur.crcStats = ComputeCrcLocked(cur);
-            WriteAppStats(appId, cur, false);
+            QueueWriteLocked(appId, cur, /*pushCloud=*/false, /*bypassDiskMerge=*/false);
             if (achChanged || statChanged)
                 ExportNativeStats(appId, cur);
             changed.push_back(appId);
@@ -2242,6 +2495,8 @@ std::vector<uint32_t> RefreshFromCloud(const std::vector<uint32_t>& appIds) {
                 cur.playtime.playtimeWindows, cur.playtime.playtimeMac,
                 cur.playtime.playtimeLinux, achChanged ? 1 : 0, statChanged ? 1 : 0);
         }
+        lock.unlock();
+        DrainPendingWrites(appId);   // fsync off-lock
     }
     return changed;
 }
@@ -2303,7 +2558,9 @@ uint32_t SetStat(uint32_t appId, uint32_t statId, uint32_t value) {
     }
 
     g_dirty[appId] = true;
+    BumpGenerationLocked(appId);
     stats.crcStats = ComputeCrcLocked(stats);
+    QueueWriteLocked(appId, stats, /*pushCloud=*/true, /*bypassDiskMerge=*/false);
     return stats.crcStats;
 }
 
@@ -2326,7 +2583,9 @@ uint32_t SetStats(uint32_t appId, const std::vector<StatEntry>& entries) {
     }
 
     g_dirty[appId] = true;
+    BumpGenerationLocked(appId);
     stats.crcStats = ComputeCrcLocked(stats);
+    QueueWriteLocked(appId, stats, /*pushCloud=*/true, /*bypassDiskMerge=*/false);
     return stats.crcStats;
 }
 
@@ -2352,7 +2611,9 @@ uint32_t SetAchievement(uint32_t appId, uint32_t statId, uint32_t bit, uint32_t 
     }
 
     g_dirty[appId] = true;
+    BumpGenerationLocked(appId);
     stats.crcStats = ComputeCrcLocked(stats);
+    QueueWriteLocked(appId, stats, /*pushCloud=*/true, /*bypassDiskMerge=*/false);
     return stats.crcStats;
 }
 
@@ -2361,6 +2622,8 @@ void SetSchema(uint32_t appId, const uint8_t* data, size_t len) {
     AppStats& stats = GetOrCreateLocked(appId);   // seed before mutate+push
     stats.schema.assign(data, data + len);
     g_dirty[appId] = true;
+    BumpGenerationLocked(appId);
+    QueueWriteLocked(appId, stats, /*pushCloud=*/true, /*bypassDiskMerge=*/false);
 }
 
 std::vector<uint8_t> GetSchema(uint32_t appId) {
@@ -2380,6 +2643,8 @@ void StartSession(uint32_t appId) {
     AppStats& stats = GetOrCreateLocked(appId);   // seed before mutate+push
     stats.playtime.lastPlayedTime = NowUnix();
     g_dirty[appId] = true;
+    BumpGenerationLocked(appId);
+    QueueWriteLocked(appId, stats, /*pushCloud=*/true, /*bypassDiskMerge=*/false);
     LOG("[Stats] Session started for app %u", appId);
 }
 
@@ -2427,8 +2692,9 @@ static bool EndSessionLocked(uint32_t appId) {
             appId, stats.crcStats);
 
     g_dirty[appId] = true;
-    SaveAppStats(appId, stats);   // updates account blob + dirty flag
-    g_dirty[appId] = false;
+    BumpGenerationLocked(appId);
+    QueueWriteLocked(appId, stats, /*pushCloud=*/true, /*bypassDiskMerge=*/false,
+                     /*clearDirty=*/true);
     ExportNativeStats(appId, stats);
     LOG("[Stats] Session ended for app %u: +%u min (total %u)",
         appId, minutes, stats.playtime.minutesForever);
@@ -2440,6 +2706,7 @@ void EndSession(uint32_t appId) {
         std::lock_guard<std::mutex> lock(g_mutex);
         if (!EndSessionLocked(appId)) return;
     }
+    DrainPendingWrites(appId);   // fsync off-lock
     // Push the account blob off-lock (the platform pushAll queues it async, so
     // this never blocks the net thread at game close).
     PushAccountBlobIfDirty();
@@ -2498,14 +2765,19 @@ std::unordered_set<uint32_t> ConsumeResetApps() {
 }
 
 void FlushAll() {
+    std::vector<uint32_t> drained;
     {
         std::lock_guard<std::mutex> lock(g_mutex);
         int flushed = 0;
         for (auto& [appId, dirty] : g_dirty) {
             if (dirty) {
                 auto it = g_cache.find(appId);
-                if (it != g_cache.end())
-                    SaveAppStats(appId, it->second);
+                if (it != g_cache.end()) {
+                    BumpGenerationLocked(appId);
+                    QueueWriteLocked(appId, it->second, /*pushCloud=*/true,
+                                     /*bypassDiskMerge=*/false, /*clearDirty=*/true);
+                    drained.push_back(appId);
+                }
                 dirty = false;
                 flushed++;
             }
@@ -2513,6 +2785,7 @@ void FlushAll() {
         if (flushed)
             LOG("[Stats] Flushed %d app(s) to disk", flushed);
     }
+    for (uint32_t appId : drained) DrainPendingWrites(appId);
     // Push the account blob once for all flushed apps (outside the lock).
     PushAccountBlobIfDirty();
 }

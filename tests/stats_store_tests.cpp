@@ -834,6 +834,45 @@ void TestRetryNativeImportsAfterLogin() {
   EndTest();
 }
 
+
+void TestConcurrentMutationsNeverLost() {
+  BeginTest("concurrent");
+  // Hammer SetStat from two threads while FlushAll drains off-lock. The
+  // generation check must keep the newest value durable: a stale snapshot
+  // clearing dirty during the fsync would silently drop the update.
+  std::atomic<bool> stop{false};
+  std::thread a([&] { while (!stop.load()) SetStat(777, 1, 11); });
+  std::thread b([&] { while (!stop.load()) SetStat(777, 1, 22); });
+  std::thread flusher([&] {
+    for (int i = 0; i < 200 && !stop.load(); ++i) {
+      FlushAll();
+      std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+  });
+  std::this_thread::sleep_for(std::chrono::milliseconds(300));
+  stop.store(true);
+  a.join(); b.join(); flusher.join();
+  FlushAll();
+  // Final write must be one of the two values, and the file must parse.
+  auto content = ReadText(StatsFile(777));
+  CHECK0(!content.empty());
+  if (!content.empty()) {
+    auto root = Parse(content);
+    const auto* se = FindStat(root, 1);
+    CHECK0(se != nullptr);
+    if (se) CHECK0(U32(*se, "value") == 11 || U32(*se, "value") == 22);
+  }
+  // Cache and disk agree after the last flush.
+  auto snap = Snapshot(777);
+  const auto* cse = FindStatE(snap, 1);
+  CHECK0(cse != nullptr);
+  if (content.empty() || !cse) { EndTest(); return; }
+  auto root2 = Parse(content);
+  const auto* dse = FindStat(root2, 1);
+  CHECK0(dse && cse->value == U32(*dse, "value"));
+  EndTest();
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -864,6 +903,7 @@ int main(int argc, char** argv) {
   if (run("TestNativeExportRoundTrip")) TestNativeExportRoundTrip();
   if (run("TestEligibilityGatesDeliveryNotArchive")) TestEligibilityGatesDeliveryNotArchive();
   if (run("TestRetryNativeImportsAfterLogin")) TestRetryNativeImportsAfterLogin();
+  if (run("TestConcurrentMutationsNeverLost")) TestConcurrentMutationsNeverLost();
 
   if (g_failures == 0) { std::printf("stats_store_tests: all tests passed\n"); return 0; }
   std::printf("stats_store_tests: %d failure(s)\n", g_failures);
