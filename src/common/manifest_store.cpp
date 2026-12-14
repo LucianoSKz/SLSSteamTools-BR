@@ -558,7 +558,7 @@ bool UpdateManifestEntry(uint32_t accountId, uint32_t appId,
 
     auto mtx = AcquireAppSyncMutex(accountId, appId);
     // Called on Steam's commit path; a hard lock here can outlive the 15s watchdog.
-    auto lock = CoopYield::LockCooperatively(*mtx);
+    auto lock = CoopYield::LockPolling(*mtx);
 
     Manifest manifest;
     TryLoadLocalManifest(accountId, appId, manifest);
@@ -575,7 +575,7 @@ bool UpdateManifestEntry(uint32_t accountId, uint32_t appId,
 bool RemoveManifestEntry(uint32_t accountId, uint32_t appId,
                          const std::string& filename) {
     auto mtx = AcquireAppSyncMutex(accountId, appId);
-    auto lock = CoopYield::LockCooperatively(*mtx);
+    auto lock = CoopYield::LockPolling(*mtx);
 
     Manifest manifest;
     if (!TryLoadLocalManifest(accountId, appId, manifest)) return true;

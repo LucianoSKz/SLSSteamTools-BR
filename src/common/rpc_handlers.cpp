@@ -880,7 +880,7 @@ RpcResult HandleGetChangelist(uint32_t appId, const std::vector<PB::Field>& reqB
                         if (!g_prefetchInflight.insert(key).second) continue;
                     }
                     bool found = false;
-                    CloudStorage::RetrieveBlob(accountId, appId, fe.filename, &found, {});
+                    CloudStorage::RetrieveBlob(accountId, appId, fe.filename, &found, {}, false);  // detached prefetch: never sleep out a quota window
                     {
                         std::lock_guard<std::mutex> lk(g_prefetchMutex);
                         g_prefetchInflight.erase(key);
@@ -1285,7 +1285,7 @@ RpcResult HandleLaunchIntent(uint32_t appId, const std::vector<PB::Field>& reqBo
         // Sync mutex: serialize state RMW to prevent interleaved publishes.
         // Cooperative acquire: hard lock would stall BMainLoop past 15s watchdog.
         auto syncMtx = CloudStorage::AcquireAppSyncMutex(accountId, appId);
-        auto syncLock = CoopYield::LockCooperatively(*syncMtx);
+        auto syncLock = CoopYield::LockPolling(*syncMtx);
 
         auto& state = stateResult.state;
         uint64_t now = static_cast<uint64_t>(time(nullptr));
@@ -1959,7 +1959,7 @@ RpcResult HandleCompleteBatch(uint32_t appId, const std::vector<PB::Field>& reqB
         }
     }
     // Heap-allocate uploads/deletes: the promote thread runs concurrently while
-    // PumpUntil yields the coroutine. A yield can invalidate the coroutine stack,
+    // PollUntil yields the coroutine. A yield can invalidate the coroutine stack,
     // so any data the promote thread touches must live on the heap.
     auto uploads = std::make_shared<std::vector<std::string>>(
         batch.uploads.begin(), batch.uploads.end());
@@ -1989,7 +1989,7 @@ RpcResult HandleCompleteBatch(uint32_t appId, const std::vector<PB::Field>& reqB
         return PB::Writer();
     }
 
-    // Promote on background thread, PumpUntil it finishes (mirrors native YldUploadFiles).
+    // Promote on background thread, PollUntil it finishes (mirrors native YldUploadFiles).
     auto tPromote = std::chrono::steady_clock::now();
     // Heap-allocate sync state: if Steam's job watchdog destroys the coroutine
     // during a yield, anything on the fiber stack becomes UAF.
@@ -2004,7 +2004,7 @@ RpcResult HandleCompleteBatch(uint32_t appId, const std::vector<PB::Field>& reqB
         });
     // Cooperative wait: pumps BMainLoop via the guarded job-coroutine yield until the
     // promote thread signals completion. Degrades to a plain spin off Steam.
-    CoopYield::PumpUntil([promoteDone]() {
+    CoopYield::PollUntil([promoteDone]() {
         return promoteDone->load(std::memory_order_acquire);
     });
     promoteThread.join();
@@ -2025,7 +2025,7 @@ RpcResult HandleCompleteBatch(uint32_t appId, const std::vector<PB::Field>& reqB
     {
         // Cooperative acquire: hard lock_guard would block BMainLoop past the 15s watchdog.
         auto syncMtx = CloudStorage::AcquireAppSyncMutex(accountId, appId);
-        auto lock = CoopYield::LockCooperatively(*syncMtx);
+        auto lock = CoopYield::LockPolling(*syncMtx);
         auto localManifest = CloudStorage::LoadLocalManifest(accountId, appId);
         for (const auto& filename : *deletes)
             localManifest.erase(filename);

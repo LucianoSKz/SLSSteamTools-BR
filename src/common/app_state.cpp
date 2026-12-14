@@ -104,7 +104,7 @@ void WaitForPendingPublish(uint32_t accountId, uint32_t appId) {
             // Runs on BMainLoop (BeginBatch handler); a hard fut.wait() here starved the
             // frame watchdog while a prior batch's publish held its barrier. Pump the job
             // coroutine instead, polling with wait_for(0). Degrades to a plain spin off Steam.
-            CoopYield::PumpUntil([&fut]() {
+            CoopYield::PollUntil([&fut]() {
                 return fut.wait_for(std::chrono::seconds(0)) ==
                        std::future_status::ready;
             });
@@ -578,7 +578,7 @@ StateFetchResult FetchCloudStateBounded(uint32_t accountId, uint32_t appId,
     auto deadline = std::chrono::steady_clock::now() +
                     std::chrono::milliseconds(deadlineMs);
     bool ready = false;
-    CoopYield::PumpUntil([&]() {
+    CoopYield::PollUntil([&]() {
         ready = (future.wait_for(std::chrono::milliseconds(0)) ==
                  std::future_status::ready);
         return ready || std::chrono::steady_clock::now() >= deadline;
@@ -655,8 +655,7 @@ StateFetchResult FetchCloudStateForServe(uint32_t accountId, uint32_t appId) {
         }
     }
     // Miss / stale / contention -> bounded live fetch. This runs on a Steam-owned
-    // thread (BeginAppUploadBatch) and CoopYield has no hook on Linux, so
-    // PumpUntil degenerates into sleep(2ms) polling. An unbounded wait here held
+    // thread (BeginAppUploadBatch) , where PollUntil is plain sleep(2ms) polling. An unbounded wait here held
     // the thread for the whole provider round-trip (measured 1.7-4.5s), which
     // trips the client watchdog -> stalled cross-thread pipe -> SIGABRT.
     // FetchCloudStateBounded detaches its worker, warms the serve cache on late
