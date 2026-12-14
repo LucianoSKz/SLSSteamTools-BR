@@ -36,6 +36,7 @@ extern "C" void CR_ClearCrashContext();
 #include <thread>
 #include <vector>
 #include <unistd.h>
+#include <sys/mman.h>
 #include <chrono>
 #include <condition_variable>
 
@@ -349,14 +350,130 @@ static const uint8_t* SerializeBodyTL(void* bodyObj, size_t* outLen) {
 }
 #endif
 
+#if defined(__x86_64__)
+// Observer on SerializePartialToArray64: the shared serializer runs for every
+// outgoing message; matching the instance vptr catches the GamesPlayed /
+// StoreUserStats2 body serializations without the x86-32 Send trampoline.
+static SerializeToArray64_t g_origSerialize64 = nullptr;
+static uintptr_t g_vtableGamesPlayed = 0;
+static uintptr_t g_vtableStoreStats2 = 0;
+static std::atomic<bool> g_serializeObserverInstalled{false};
+
+static const uint8_t* FindBytes64(const uint8_t* base, size_t size, const uint8_t* pat, size_t len) {
+    if (len == 0 || size < len) return nullptr;
+    const uint8_t* end = base + size - len;
+    for (const uint8_t* p = base; p <= end; ++p)
+        if (memcmp(p, pat, len) == 0) return p;
+    return nullptr;
+}
+
+// Vtable address point by RTTI type name: name string -> typeinfo (pointer
+// slot - 8) -> [0, typeinfo] header -> first virtual function.
+static uintptr_t FindVtableByRttiName(uintptr_t base, size_t size, const char* name) {
+    const uint8_t* b = (const uint8_t*)base;
+    const uint8_t* nameAddr = FindBytes64(b, size, (const uint8_t*)name, strlen(name));
+    if (!nameAddr) return 0;
+    const uintptr_t want = (uintptr_t)nameAddr;
+    const uint8_t* cursor = b;
+    while (const uint8_t* p = FindBytes64(cursor, (size_t)(b + size - cursor),
+                                          (const uint8_t*)&want, sizeof(want))) {
+        uintptr_t ti = (uintptr_t)p - sizeof(uintptr_t);
+        if (ti >= base) {
+            uintptr_t vptr = *(const uintptr_t*)ti;
+            if (vptr >= base && vptr < base + size) {
+                uint8_t pat[16];
+                memset(pat, 0, 8);
+                memcpy(pat + 8, &ti, 8);
+                if (const uint8_t* hit = FindBytes64(b, size, pat, sizeof(pat))) {
+                    uintptr_t vt = (uintptr_t)hit + sizeof(pat);
+                    uintptr_t f0 = *(const uintptr_t*)vt;
+                    if (f0 >= base && f0 < base + size) return vt;
+                }
+            }
+        }
+        cursor = p + 1;
+    }
+    return 0;
+}
+
+static void* SerializeObserver64(void* msg, void* buffer, int size) {
+    void* end = g_origSerialize64(msg, buffer, size);
+    if (!msg || !buffer || !end) return end;
+    uintptr_t vptr = *(uintptr_t*)msg;
+    const uint8_t* bytes = (const uint8_t*)buffer;
+    size_t len = (size_t)((const uint8_t*)end - bytes);
+    if (len == 0 || size < 0 || len > (size_t)size) return end;
+    if (vptr == g_vtableGamesPlayed &&
+        MetadataSync::syncPlaytime.load(std::memory_order_relaxed)) {
+        LOG("[Stats] GamesPlayed observed at serialize (%zu bytes) -> session tracking", len);
+        auto ended = StatsHandlers::ObserveGamesPlayed(bytes, len);
+        if (!ended.empty() && LivePlaytime::Ready()) {
+            PB::Writer notice = StatsHandlers::BuildLastPlayedNotificationBody(ended);
+            if (notice.Size() > 0) {
+                LivePlaytime::Queue(notice.Data());
+                LOG("[Stats] Queued live playtime update for %zu local app(s)", ended.size());
+            }
+        }
+    } else if (vptr == g_vtableStoreStats2 &&
+               MetadataSync::syncAchievements.load(std::memory_order_relaxed)) {
+        LOG("[Stats] StoreUserStats2 observed at serialize (%zu bytes) -> capturing unlocks", len);
+        StatsHandlers::ObserveStoreUserStats(bytes, len);
+    }
+    return end;
+}
+
+static bool MakeWritable64(void* addr, size_t len) {
+    long pageSize = sysconf(_SC_PAGESIZE);
+    uintptr_t page = (uintptr_t)addr & ~(uintptr_t)(pageSize - 1);
+    uintptr_t endAddr = (uintptr_t)addr + len;
+    size_t pageLen = ((endAddr - page) + (pageSize - 1)) & ~(size_t)(pageSize - 1);
+    return mprotect((void*)page, pageLen, PROT_READ | PROT_WRITE | PROT_EXEC) == 0;
+}
+
+static void InstallSerializeObserver64(uintptr_t steamclientBase, size_t steamclientSize) {
+    bool expected = false;
+    if (!g_serializeObserverInstalled.compare_exchange_strong(expected, true)) return;
+    auto fail = [](const char* why) {
+        LOG("[GamesPlayed] 64-bit serialize observer disabled: %s", why);
+    };
+    if (!g_serializeToArray64) { fail("SerializePartialToArray not resolved"); return; }
+    g_vtableGamesPlayed = FindVtableByRttiName(steamclientBase, steamclientSize,
+                                               "21CMsgClientGamesPlayed");
+    g_vtableStoreStats2 = FindVtableByRttiName(steamclientBase, steamclientSize,
+                                               "25CMsgClientStoreUserStats2");
+    if (!g_vtableGamesPlayed || !g_vtableStoreStats2) { fail("message vtables not found"); return; }
+    uint8_t* target = (uint8_t*)g_serializeToArray64;
+    static const uint8_t kPrologue[] = {0x41, 0x55, 0x41, 0x54, 0x55, 0x48, 0x63, 0xEA,
+                                        0x48, 0x01, 0xF5, 0x48, 0x83, 0xEC, 0x70};
+    if (memcmp(target, kPrologue, sizeof(kPrologue)) != 0) {
+        fail("unexpected SerializePartialToArray prologue");
+        return;
+    }
+    long pageSize = sysconf(_SC_PAGESIZE);
+    uint8_t* tramp = (uint8_t*)mmap(nullptr, (size_t)pageSize,
+                                    PROT_READ | PROT_WRITE | PROT_EXEC,
+                                    MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (tramp == MAP_FAILED) { fail("mmap trampoline failed"); return; }
+    memcpy(tramp, kPrologue, sizeof(kPrologue));
+    auto jmpabs = [](uint8_t* dst, uintptr_t addr) {
+        dst[0] = 0xFF; dst[1] = 0x25;
+        memset(dst + 2, 0, 4);
+        memcpy(dst + 6, &addr, 8);
+    };
+    jmpabs(tramp + sizeof(kPrologue), (uintptr_t)(target + sizeof(kPrologue)));
+    g_origSerialize64 = (SerializeToArray64_t)tramp;
+    if (!MakeWritable64(target, 14)) { fail("mprotect failed"); return; }
+    jmpabs(target, (uintptr_t)&SerializeObserver64);
+    target[14] = 0x90;
+    __builtin___clear_cache((char*)tramp, (char*)tramp + pageSize);
+    __builtin___clear_cache((char*)target, (char*)target + 15);
+    LOG("[GamesPlayed] 64-bit serialize observer installed (GamesPlayed + StoreUserStats2)");
+}
+#endif
+
 void CloudHooks::InstallGamesPlayedObserver(uintptr_t steamclientBase, size_t steamclientSize) {
 #if defined(__x86_64__)
-    // shortcut: gamesplayed_hook.cpp is x86-32 only (pushad trampoline, 32-bit
-    // message offsets); port it before enabling playtime tracking on steamclient64.
-    (void)steamclientBase;
-    (void)steamclientSize;
-    LOG("[GamesPlayed] 64-bit steamclient: playtime tracking not implemented -- disabled");
-    return;
+    InstallSerializeObserver64(steamclientBase, steamclientSize);
 #else
     if (!g_serializeToArray) {
         LOG("[GamesPlayed] serializer not resolved -- playtime tracking disabled");
