@@ -121,7 +121,7 @@ static std::condition_variable g_seedCv;
 // (used by startup reconcile). Called WITHOUT g_mutex held (per-app write
 // mutex only): it does file and JSON I/O, which must not stall game-facing
 // store calls. `acct` is the account the snapshot was taken under.
-static void WriteAppStats(uint32_t appId, const AppStats& stats, bool pushCloud,
+static bool WriteAppStats(uint32_t appId, const AppStats& stats, bool pushCloud,
                           bool bypassDiskMerge, uint32_t acct);
 // Caller holds g_mutex (seed/reconcile under the lock): enqueues the write
 // instead of fsyncing under the lock. Defined below near LoadAppStats.
@@ -1746,7 +1746,7 @@ static bool LoadAppStatsLocked(uint32_t appId, AppStats& out) {
 // locally only; the cloud is written on session end, when playtime accrues.
 // Called WITHOUT g_mutex held (per-app write mutex only): file/JSON I/O must
 // not stall game-facing calls. `acct` is the snapshot's account.
-static void WriteAppStats(uint32_t appId, const AppStats& stats, bool pushCloud,
+static bool WriteAppStats(uint32_t appId, const AppStats& stats, bool pushCloud,
                           bool bypassDiskMerge, uint32_t acct) {
     // Private archive persistence is NOT delivery to Steam. Keep migrations
     // durable even while license evidence is unavailable; capture/delivery
@@ -1756,7 +1756,7 @@ static void WriteAppStats(uint32_t appId, const AppStats& stats, bool pushCloud,
         std::lock_guard<std::mutex> lock(g_mutex);
         root = g_storageRoot;
     }
-    if (acct == 0) return;   // no account yet; skip disk I/O
+    if (acct == 0) return false;   // no account yet; skip disk I/O
     std::string dir = root + "/" + std::to_string(acct);
     std::string path = dir + "/" + std::to_string(appId) + ".json";
 
@@ -1793,15 +1793,18 @@ static void WriteAppStats(uint32_t appId, const AppStats& stats, bool pushCloud,
 
     std::string json = BuildAppStatsJson(merged);
 
-    if (!FileUtil::AtomicWriteText(path, json))
+    bool ok = FileUtil::AtomicWriteText(path, json);
+    if (!ok)
         LOG("[Stats] WriteAppStats app %u: failed to write %s", appId, path.c_str());
 
     if (!merged.schema.empty()) {
         std::string schemaPath = dir + "/schemas/" + std::to_string(appId) + ".bin";
         if (!FileUtil::AtomicWriteBinary(schemaPath, merged.schema.data(),
-                                         merged.schema.size()))
+                                         merged.schema.size())) {
             LOG("[Stats] WriteAppStats app %u: failed to write schema %s",
                 appId, schemaPath.c_str());
+            ok = false;
+        }
     }
 
     if (pushCloud) {
@@ -1810,6 +1813,7 @@ static void WriteAppStats(uint32_t appId, const AppStats& stats, bool pushCloud,
         g_cloudBlobByApp[appId] = json;
         MarkAccountBlobDirtyLocked();
     }
+    return ok;
 }
 
 // Drain this app's queued writes off g_mutex. Per-app mutex serializes two
@@ -1871,11 +1875,16 @@ static void DrainPendingWrites(uint32_t appId) {
                 }
             }
             if (!fresh) continue;   // a newer snapshot already landed
-            WriteAppStats(appId, item.stats, item.pushCloud, item.bypassDiskMerge,
-                          item.accountId);
+            bool wrote = WriteAppStats(appId, item.stats, item.pushCloud,
+                                      item.bypassDiskMerge, item.accountId);
 
-            // Only clear dirty when no mutation landed after the snapshot.
-            if (item.clearDirty && item.dirtyGen != 0) {
+            // Only clear dirty when the write landed and no mutation landed
+            // after the snapshot. A failed write stays dirty so the next
+            // FlushAll retries it from the cache instead of losing it.
+            if (!wrote) {
+                std::lock_guard<std::mutex> lock(g_mutex);
+                g_dirty[appId] = true;
+            } else if (item.clearDirty && item.dirtyGen != 0) {
                 std::lock_guard<std::mutex> lock(g_mutex);
                 uint64_t cur = 0;
                 auto git = g_dirtyGeneration.find(appId);

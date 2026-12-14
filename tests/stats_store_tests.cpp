@@ -835,6 +835,36 @@ void TestRetryNativeImportsAfterLogin() {
 }
 
 
+void TestDiskWriteFailureRetriedOnNextFlush() {
+  BeginTest("diskfailretry");
+  AppStats st{};
+  st.stats.push_back(StatEntry{1, 10, StatMerge::Overwrite});
+  SaveAppStats(777, st);
+  CHECK0(std::filesystem::exists(StatsFile(777)));
+
+  // Make the account dir unwritable: ResetStats' drain cannot land its
+  // write, so the app must stay dirty instead of being marked clean.
+  std::error_code ec;
+  std::filesystem::permissions(AccountDir(),
+      std::filesystem::perms::owner_read | std::filesystem::perms::owner_exec,
+      std::filesystem::perm_options::replace, ec);
+  CHECK0(!ec);
+  ResetStats(777);
+
+  std::filesystem::permissions(AccountDir(),
+      std::filesystem::perms::owner_all, std::filesystem::perm_options::replace, ec);
+  FlushAll();  // retries the failed write from the cache
+
+  auto content = ReadText(StatsFile(777));
+  CHECK0(!content.empty());
+  if (!content.empty()) {
+    auto root = Parse(content);
+    CHECK0(FindStat(root, 1) == nullptr);  // cleared stats finally landed
+  }
+  EndTest();
+}
+
+
 void TestConcurrentMutationsNeverLost() {
   BeginTest("concurrent");
   // Hammer SetStat from two threads while FlushAll drains off-lock. The
@@ -903,6 +933,7 @@ int main(int argc, char** argv) {
   if (run("TestNativeExportRoundTrip")) TestNativeExportRoundTrip();
   if (run("TestEligibilityGatesDeliveryNotArchive")) TestEligibilityGatesDeliveryNotArchive();
   if (run("TestRetryNativeImportsAfterLogin")) TestRetryNativeImportsAfterLogin();
+  if (run("TestDiskWriteFailureRetriedOnNextFlush")) TestDiskWriteFailureRetriedOnNextFlush();
   if (run("TestConcurrentMutationsNeverLost")) TestConcurrentMutationsNeverLost();
 
   if (g_failures == 0) { std::printf("stats_store_tests: all tests passed\n"); return 0; }
