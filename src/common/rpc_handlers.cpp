@@ -534,85 +534,83 @@ static std::string GetMachineName() {
 
 
 // Returns the blob-store file list; Steam compares vs. remotecache.vdf.
-RpcResult HandleGetChangelist(uint32_t appId, const std::vector<PB::Field>& reqBody) {
-    SetRpcCrashContext("GetChangelist:entry", "Cloud.GetAppFileChangelist#1", appId);
-    auto* cnField = PB::FindField(reqBody, 2);
-    uint64_t clientChangeNumber = cnField ? cnField->varintVal : 0;
+// HandleGetChangelist phase helpers (extracted; behavior unchanged).
+struct PreparedFile {
+    std::string leaf;
+    uint32_t prefixIdx;
+    const LocalStorage::FileEntry* entry;
+};
+struct ChangelistCloudState {
+    CloudStorage::Manifest cloudManifest;
+    std::unordered_map<std::string, CloudStorage::FileEntry> cloudFileEntries;
+    bool haveCloudManifest = false;
+    uint64_t cloudCN = 0;
+    uint64_t appBuildIdHwm = 0;
+    CloudStorage::CloudAppState fetchedState;
+    bool haveFetchedState = false;
+    bool inconclusiveFetch = false;
+};
+struct ChangelistServeResult {
+    std::vector<LocalStorage::FileEntry> files;
+    uint64_t serverChangeNumber = 0;
+    bool responseIsDelta = true;
+};
+struct ChangelistTokenSets {
+    std::unordered_set<std::string> rootTokens;
+    bool appHasUfsRules = true;
+    std::unordered_map<std::string, std::string> fileTokenSnapshot;
+    std::string defaultToken;
+};
 
-    uint32_t accountId = 0;
-    SetRpcCrashContext("GetChangelist:account", "Cloud.GetAppFileChangelist#1", appId);
-    if (!RequireAccountId("GetAppFileChangelist", appId, accountId)) {
-        // is_only_delta=1 prevents Steam queuing ClientDeleteFile.
-        PB::Writer body;
-        body.WriteVarint(1, 0);                    // current_change_number
-        body.WriteVarint(3, 1);                    // is_only_delta = 1
-        body.WriteString(5, GetMachineName());     // machine_names
-        body.WriteVarint(6, 0);                    // app_buildid_hwm
-        return body;
-    }
-    uint64_t appKey = MakeAppAccountKey(accountId, appId);
-
-    // Inject quota before ComputeLastKnownSyncState can run.
-    EnsureAppQuotaInjected(accountId, appId, nullptr);
-    EnsureSaveFilesInjected(appId);
-
-    // Wait for any in-flight publish so the cloud fetch below sees post-upload CN.
-    // Without this, a rapid quit→launch reads stale state. Typically instant.
-    if (CloudStorage::IsCloudActive())
-        CloudStorage::WaitForPendingPublish(accountId, appId);
-
-    // Fast path: if full manifest already sent this session and cloud CN unchanged,
-    // return empty delta. Serving 0 files is the only way to prevent per-file
-    // reconciliation (IDA-verified: sub_138534B80 CN check is logging-only).
+static void ProbeSentFullCache(uint32_t accountId, uint32_t appId) {
+    const uint64_t cacheKey = MakeAppAccountKey(accountId, appId);
+    bool repeatCall = false;
+    uint64_t cachedCN = 0;
+    uint64_t cachedBuildId = 0;
     {
-        const uint64_t cacheKey = MakeAppAccountKey(accountId, appId);
-        bool repeatCall = false;
-        uint64_t cachedCN = 0;
-        uint64_t cachedBuildId = 0;
-        {
-            std::lock_guard<std::mutex> lock(g_fullManifestSentMutex);
-            if (g_fullManifestSentApps.count(cacheKey) > 0) {
-                repeatCall = true;
-                cachedCN = GetCachedCloudCN(accountId, appId);
-                cachedBuildId = GetCachedAppBuildIdHwm(accountId, appId);
-            }
-        }
-        if (repeatCall) {
-            // CN probe; on change, invalidate cache and fall through to full fetch.
-            bool probeNeeded = CloudStorage::IsCloudActive() && cachedCN > 0;
-            uint64_t remoteCN = probeNeeded
-                ? CloudStorage::FetchCloudCN(accountId, appId) : cachedCN;
-            if (probeNeeded && remoteCN == 0) {
-                // Probe failed; invalidate cache and fall through to full fetch.
-                LOG("[NS-CL] GetAppFileChangelist app=%u: CN probe failed, invalidating cache",
-                    appId);
-                std::lock_guard<std::mutex> lock(g_fullManifestSentMutex);
-                g_fullManifestSentApps.erase(cacheKey);
-                g_cachedCloudCN.erase(cacheKey);
-                g_cachedAppBuildIdHwm.erase(cacheKey);
-                // Fall through to full fetch below
-            } else if (remoteCN != cachedCN) {
-                LOG("[NS-CL] GetAppFileChangelist app=%u: remote CN=%llu differs from cached CN=%llu, invalidating cache",
-                    appId, remoteCN, cachedCN);
-                std::lock_guard<std::mutex> lock(g_fullManifestSentMutex);
-                g_fullManifestSentApps.erase(cacheKey);
-                g_cachedCloudCN.erase(cacheKey);
-                g_cachedAppBuildIdHwm.erase(cacheKey);
-                // Fall through to full fetch below
-            } else {
-                // CN unchanged, but a previous serve may have failed to
-                // download (quota 404s): fall through and let the main path
-                // re-serve whatever is missing locally instead of trusting
-                // the sent-full flag for the rest of the session.
-                LOG("[NS-CL] GetAppFileChangelist app=%u: repeat call, CN unchanged (%llu), "
-                    "verifying local presence on the full path",
-                    appId, cachedCN);
-                (void)cachedBuildId;
-            }
+        std::lock_guard<std::mutex> lock(g_fullManifestSentMutex);
+        if (g_fullManifestSentApps.count(cacheKey) > 0) {
+            repeatCall = true;
+            cachedCN = GetCachedCloudCN(accountId, appId);
+            cachedBuildId = GetCachedAppBuildIdHwm(accountId, appId);
         }
     }
+    if (repeatCall) {
+        // CN probe; on change, invalidate cache and fall through to full fetch.
+        bool probeNeeded = CloudStorage::IsCloudActive() && cachedCN > 0;
+        uint64_t remoteCN = probeNeeded
+            ? CloudStorage::FetchCloudCN(accountId, appId) : cachedCN;
+        if (probeNeeded && remoteCN == 0) {
+            // Probe failed; invalidate cache and fall through to full fetch.
+            LOG("[NS-CL] GetAppFileChangelist app=%u: CN probe failed, invalidating cache",
+                appId);
+            std::lock_guard<std::mutex> lock(g_fullManifestSentMutex);
+            g_fullManifestSentApps.erase(cacheKey);
+            g_cachedCloudCN.erase(cacheKey);
+            g_cachedAppBuildIdHwm.erase(cacheKey);
+            // Fall through to full fetch below
+        } else if (remoteCN != cachedCN) {
+            LOG("[NS-CL] GetAppFileChangelist app=%u: remote CN=%llu differs from cached CN=%llu, invalidating cache",
+                appId, remoteCN, cachedCN);
+            std::lock_guard<std::mutex> lock(g_fullManifestSentMutex);
+            g_fullManifestSentApps.erase(cacheKey);
+            g_cachedCloudCN.erase(cacheKey);
+            g_cachedAppBuildIdHwm.erase(cacheKey);
+            // Fall through to full fetch below
+        } else {
+            // CN unchanged, but a previous serve may have failed to
+            // download (quota 404s): fall through and let the main path
+            // re-serve whatever is missing locally instead of trusting
+            // the sent-full flag for the rest of the session.
+            LOG("[NS-CL] GetAppFileChangelist app=%u: repeat call, CN unchanged (%llu), "
+                "verifying local presence on the full path",
+                appId, cachedCN);
+            (void)cachedBuildId;
+        }
+    }
+}
 
-    // Track whether we fetched fresh manifest from cloud this call
+static ChangelistCloudState ResolveChangelistCloudState(uint32_t accountId, uint32_t appId) {
     CloudStorage::Manifest cloudManifest;
     std::unordered_map<std::string, CloudStorage::FileEntry> cloudFileEntries; // full per-file state from cloud
     bool haveCloudManifest = false;
@@ -694,12 +692,26 @@ RpcResult HandleGetChangelist(uint32_t appId, const std::vector<PB::Field>& reqB
         LOG("[NS-CL] GetAppFileChangelist app=%u: local fallback CN=%llu (%zu files)",
             appId, cloudCN, cloudManifest.size());
     }
+    ChangelistCloudState result;
+    result.cloudManifest = std::move(cloudManifest);
+    result.cloudFileEntries = std::move(cloudFileEntries);
+    result.haveCloudManifest = haveCloudManifest;
+    result.cloudCN = cloudCN;
+    result.appBuildIdHwm = appBuildIdHwm;
+    result.fetchedState = std::move(fetchedState);
+    result.haveFetchedState = haveFetchedState;
+    result.inconclusiveFetch = inconclusiveFetch;
+    return result;
+}
 
-    // Answer with real cloud state and let Steam drive uploads via its own
-    // BeginBatch/CompleteBatch. Reconciling a merged manifest from local blobs here
-    // advertised files before their blobs were durable -- the phantom-manifest bug.
-
-    // Build file list - either from cloud manifest (fast path) or local blobs
+static ChangelistServeResult DecideChangelistServe(
+        uint32_t accountId, uint32_t appId, uint64_t clientChangeNumber,
+        const ChangelistCloudState& st) {
+    const auto& cloudManifest = st.cloudManifest;
+    bool haveCloudManifest = st.haveCloudManifest;
+    uint64_t cloudCN = st.cloudCN;
+    uint64_t appBuildIdHwm = st.appBuildIdHwm;
+    bool inconclusiveFetch = st.inconclusiveFetch;
     std::vector<LocalStorage::FileEntry> files;
     uint64_t serverChangeNumber = 0;  // Initialize to prevent UB in edge cases
     bool responseIsDelta = true;
@@ -842,7 +854,13 @@ RpcResult HandleGetChangelist(uint32_t appId, const std::vector<PB::Field>& reqB
                 return IsReservedBlobFilename(fe.filename);
             }), files.end());
     }
+    return {std::move(files), serverChangeNumber, responseIsDelta};
+}
 
+static void CacheChangelistResult(
+        uint32_t accountId, uint32_t appId, uint64_t clientChangeNumber,
+        uint64_t serverChangeNumber, const std::vector<LocalStorage::FileEntry>& files,
+        uint64_t appBuildIdHwm) {
     LOG("[NS-CL] GetAppFileChangelist app=%u clientCN=%llu serverCN=%llu files=%zu",
         appId, clientChangeNumber, serverChangeNumber, files.size());
 
@@ -857,12 +875,11 @@ RpcResult HandleGetChangelist(uint32_t appId, const std::vector<PB::Field>& reqB
             g_cachedAppBuildIdHwm[cacheKey] = appBuildIdHwm;
         }
     }
+}
 
-    // Prefetch announced blobs in the background: Steam requests them seconds
-    // later via the local HTTP server, and a quota retry inside that request
-    // can exceed Steam's download patience (cancelled at 0 bytes). Warming
-    // the local cache here turns that GET into a local hit. Files whose
-    // local SHA already matches the announced one are skipped.
+static void PrefetchAnnouncedBlobs(
+        uint32_t accountId, uint32_t appId, bool haveFetchedState,
+        const std::vector<LocalStorage::FileEntry>& files) {
     if (haveFetchedState && CloudStorage::IsCloudActive() && !files.empty()) {
         std::vector<LocalStorage::FileEntry> announced = files;
         try {
@@ -890,12 +907,10 @@ RpcResult HandleGetChangelist(uint32_t appId, const std::vector<PB::Field>& reqB
         } catch (...) {
         }
     }
+}
 
-    // build path_prefix table and file entries
-    std::unordered_map<std::string, uint32_t> prefixMap;
-    std::vector<std::string> prefixList;
-    std::string machineName = GetMachineName();
-
+static ChangelistTokenSets LoadChangelistTokenSets(uint32_t accountId, uint32_t appId,
+                                                      uint64_t appKey) {
     std::unordered_set<std::string> rootTokens;
     bool appHasUfsRules = true; // assume yes until proven otherwise
     {
@@ -989,16 +1004,18 @@ RpcResult HandleGetChangelist(uint32_t appId, const std::vector<PB::Field>& reqB
             defaultToken = sorted.front();
         }
     }
+    return {std::move(rootTokens), appHasUfsRules, std::move(fileTokenSnapshot),
+            std::move(defaultToken)};
+}
 
+static void PrepareChangelistFiles(
+        uint32_t accountId, uint32_t appId, std::vector<LocalStorage::FileEntry>& files,
+        const std::unordered_map<std::string, std::string>& fileTokenSnapshot,
+        const std::string& defaultToken, std::vector<PreparedFile>& prepared,
+        std::vector<std::string>& prefixList,
+        std::vector<RemotecacheCandidate>& remotecacheCandidates) {
+    std::unordered_map<std::string, uint32_t> prefixMap;
 
-    struct PreparedFile {
-        std::string leaf;
-        uint32_t prefixIdx;
-        const LocalStorage::FileEntry* entry;
-    };
-    std::vector<PreparedFile> prepared;
-
-    std::vector<RemotecacheCandidate> remotecacheCandidates;
     remotecacheCandidates.reserve(files.size());
 
     // Multi-root serving: emit one wire entry per matching rule root (mirrors native).
@@ -1163,10 +1180,13 @@ RpcResult HandleGetChangelist(uint32_t appId, const std::vector<PB::Field>& reqB
         remotecacheCandidates.push_back(
             { fe.filename, primaryToken, fe.sha, fe.timestamp, fe.rawSize });
     }
+}
 
-    // Don't pre-seed remotecache.vdf; let Steam manage it via GetChangelist diffs.
-    // Pre-seeding caused conflicts (Steam interpreted it as "local changed").
-
+static PB::Writer BuildChangelistResponse(
+        uint32_t appId, uint64_t serverChangeNumber, bool responseIsDelta,
+        uint64_t appBuildIdHwm, const std::vector<PreparedFile>& prepared,
+        const std::vector<std::string>& prefixList, const std::string& machineName,
+        const std::unordered_map<std::string, CloudStorage::FileEntry>& cloudFileEntries) {
     SetRpcCrashContext("GetChangelist:write-response", "Cloud.GetAppFileChangelist#1", appId);
     PB::Writer body;
     body.WriteVarint(1, serverChangeNumber);                     // current_change_number
@@ -1236,8 +1256,82 @@ RpcResult HandleGetChangelist(uint32_t appId, const std::vector<PB::Field>& reqB
         }
     }
 #endif
-
     return body;
+}
+
+RpcResult HandleGetChangelist(uint32_t appId, const std::vector<PB::Field>& reqBody) {
+    SetRpcCrashContext("GetChangelist:entry", "Cloud.GetAppFileChangelist#1", appId);
+    auto* cnField = PB::FindField(reqBody, 2);
+    uint64_t clientChangeNumber = cnField ? cnField->varintVal : 0;
+
+    uint32_t accountId = 0;
+    SetRpcCrashContext("GetChangelist:account", "Cloud.GetAppFileChangelist#1", appId);
+    if (!RequireAccountId("GetAppFileChangelist", appId, accountId)) {
+        // is_only_delta=1 prevents Steam queuing ClientDeleteFile.
+        PB::Writer body;
+        body.WriteVarint(1, 0);                    // current_change_number
+        body.WriteVarint(3, 1);                    // is_only_delta = 1
+        body.WriteString(5, GetMachineName());     // machine_names
+        body.WriteVarint(6, 0);                    // app_buildid_hwm
+        return body;
+    }
+    uint64_t appKey = MakeAppAccountKey(accountId, appId);
+
+    // Inject quota before ComputeLastKnownSyncState can run.
+    EnsureAppQuotaInjected(accountId, appId, nullptr);
+    EnsureSaveFilesInjected(appId);
+
+    // Wait for any in-flight publish so the cloud fetch below sees post-upload CN.
+    // Without this, a rapid quit→launch reads stale state. Typically instant.
+    if (CloudStorage::IsCloudActive())
+        CloudStorage::WaitForPendingPublish(accountId, appId);
+
+    // Fast path: if full manifest already sent this session and cloud CN unchanged,
+    // return empty delta. Serving 0 files is the only way to prevent per-file
+    // reconciliation (IDA-verified: sub_138534B80 CN check is logging-only).
+    ProbeSentFullCache(accountId, appId);
+
+    // Track whether we fetched fresh manifest from cloud this call
+    ChangelistCloudState cloudState = ResolveChangelistCloudState(accountId, appId);
+    auto& cloudFileEntries = cloudState.cloudFileEntries;
+    uint64_t appBuildIdHwm = cloudState.appBuildIdHwm;
+    bool haveFetchedState = cloudState.haveFetchedState;
+
+    // Answer with real cloud state and let Steam drive uploads via its own
+    // BeginBatch/CompleteBatch. Reconciling a merged manifest from local blobs here
+    // advertised files before their blobs were durable -- the phantom-manifest bug.
+
+    // Build file list - either from cloud manifest (fast path) or local blobs
+    ChangelistServeResult serve = DecideChangelistServe(accountId, appId, clientChangeNumber, cloudState);
+    std::vector<LocalStorage::FileEntry> files = std::move(serve.files);
+    uint64_t serverChangeNumber = serve.serverChangeNumber;
+    bool responseIsDelta = serve.responseIsDelta;
+
+    CacheChangelistResult(accountId, appId, clientChangeNumber, serverChangeNumber, files, appBuildIdHwm);
+
+    // Prefetch announced blobs in the background: Steam requests them seconds
+    // later via the local HTTP server, and a quota retry inside that request
+    // can exceed Steam's download patience (cancelled at 0 bytes). Warming
+    // the local cache here turns that GET into a local hit. Files whose
+    // local SHA already matches the announced one are skipped.
+    PrefetchAnnouncedBlobs(accountId, appId, haveFetchedState, files);
+
+    // build path_prefix table and file entries
+    std::string machineName = GetMachineName();
+
+    ChangelistTokenSets tokenSets = LoadChangelistTokenSets(accountId, appId, appKey);
+
+    std::vector<PreparedFile> prepared;
+    std::vector<std::string> prefixList;
+    std::vector<RemotecacheCandidate> remotecacheCandidates;
+    PrepareChangelistFiles(accountId, appId, files, tokenSets.fileTokenSnapshot,
+                           tokenSets.defaultToken, prepared, prefixList, remotecacheCandidates);
+
+    // Don't pre-seed remotecache.vdf; let Steam manage it via GetChangelist diffs.
+    // Pre-seeding caused conflicts (Steam interpreted it as "local changed").
+
+    return BuildChangelistResponse(appId, serverChangeNumber, responseIsDelta, appBuildIdHwm,
+                                   prepared, prefixList, machineName, cloudFileEntries);
 }
 
 // SignalAppLaunchIntent: return pending_remote_operations.
