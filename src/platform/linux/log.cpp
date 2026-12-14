@@ -83,7 +83,13 @@ static void TruncateIfNeeded() {
     long pos = ftell(g_logFile);
     if (pos < 0 || pos < MAX_LOG_SIZE) return;
     fclose(g_logFile);
-    if (g_logPathBuf[0]) remove(g_logPathBuf);
+    if (g_logPathBuf[0]) {
+        // Rotate instead of delete: other processes (steamwebhelper etc.) hold
+        // the old fd and keep writing there; remove() would lose their lines.
+        char rotated[sizeof(g_logPathBuf) + 4];
+        snprintf(rotated, sizeof(rotated), "%s.1", g_logPathBuf);
+        rename(g_logPathBuf, rotated);
+    }
     g_logFile = OpenLogFile();
     if (g_logFile) {
         fprintf(g_logFile, "=== Log truncated (size limit reached) ===\n");
