@@ -1321,7 +1321,6 @@ RpcResult HandleGetChangelist(uint32_t appId, const std::vector<PB::Field>& reqB
 
     ChangelistTokenSets tokenSets = LoadChangelistTokenSets(accountId, appId, appKey);
 
-
     std::vector<PreparedFile> prepared;
     std::vector<std::string> prefixList;
     std::vector<RemotecacheCandidate> remotecacheCandidates;

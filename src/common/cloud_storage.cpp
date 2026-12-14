@@ -2996,25 +2996,25 @@ static bool SyncFromCloudInner(uint32_t accountId, uint32_t appId, bool isSweep)
         accountId, appId, isSweep, cloudHadNewerCN, cloudCN, cnPersisted, cloudBlobs, syncManifest);
     int downloaded = dlResult.downloaded, skipped = dlResult.skipped, failed = dlResult.failed;
     bool timedOut = dlResult.timedOut;
-        if (cloudHadNewerCN && (failed > 0 || timedOut)) {
-            rollbackNewerCloudState("blob sync was incomplete");
-        }
-        if (downloaded > 0 && !rolledBackNewerCloudState) {
-            LOG("[CloudStorage] SyncFromCloud app %u: downloaded %d blobs from cloud (skipped %d cached)",
-                appId, downloaded, skipped);
-            hadNewer = true;
-        }
-        // Prune requires a verified-complete listing; a partial listing
-        // would silently delete blobs that exist above the recursion cap.
-        if (cloudHadNewerCN && cloudListSucceeded && cloudListComplete && !cloudBlobNames.empty()) {
-            RemoveLocalBlobsNotInCloud(accountId, appId, cloudBlobNames, g_localRoot);
-        } else if (cloudHadNewerCN && cloudListSucceeded && cloudListComplete && cloudBlobNames.empty()) {
-            LOG("[CloudStorage] SyncFromCloud app %u: empty blob listing is not explicit enough to prune local blobs",
-                appId);
-        } else if (cloudHadNewerCN && cloudListSucceeded && !cloudListComplete) {
-            LOG("[CloudStorage] SyncFromCloud app %u: skipping local-blob prune because provider listing was incomplete",
-                appId);
-        }
+    if (cloudHadNewerCN && (failed > 0 || timedOut)) {
+        rollbackNewerCloudState("blob sync was incomplete");
+    }
+    if (downloaded > 0 && !rolledBackNewerCloudState) {
+        LOG("[CloudStorage] SyncFromCloud app %u: downloaded %d blobs from cloud (skipped %d cached)",
+            appId, downloaded, skipped);
+        hadNewer = true;
+    }
+    // Prune requires a verified-complete listing; a partial listing
+    // would silently delete blobs that exist above the recursion cap.
+    if (cloudHadNewerCN && cloudListSucceeded && cloudListComplete && !cloudBlobNames.empty()) {
+        RemoveLocalBlobsNotInCloud(accountId, appId, cloudBlobNames, g_localRoot);
+    } else if (cloudHadNewerCN && cloudListSucceeded && cloudListComplete && cloudBlobNames.empty()) {
+        LOG("[CloudStorage] SyncFromCloud app %u: empty blob listing is not explicit enough to prune local blobs",
+            appId);
+    } else if (cloudHadNewerCN && cloudListSucceeded && !cloudListComplete) {
+        LOG("[CloudStorage] SyncFromCloud app %u: skipping local-blob prune because provider listing was incomplete",
+            appId);
+    }
 
     // Gap-repair from local cache; verified-complete listing only (an incomplete sub-tree looks identical to empty).
     GapRepairProviderFromLocalCache(
