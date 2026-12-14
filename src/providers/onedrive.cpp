@@ -211,7 +211,7 @@ std::optional<std::vector<uint8_t>>
 OneDriveProvider::DownloadFileById(const std::string& itemId) {
     for (int attempt = 0; attempt <= 3; ++attempt) {
         if (attempt > 0)
-            std::this_thread::sleep_for(std::chrono::seconds(attempt));
+            std::this_thread::sleep_for(std::chrono::milliseconds(CloudBackoffDelayMs(attempt - 1)));
 
         std::string path = "/v1.0/me/drive/items/" + itemId + "/content";
         auto r = AuthenticatedGetWithRedirect(path);

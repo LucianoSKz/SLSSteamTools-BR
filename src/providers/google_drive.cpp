@@ -783,9 +783,10 @@ GoogleDriveProvider::UploadStatus GoogleDriveProvider::UploadOrUpdate(
         BCryptGenRandom(NULL, randBytes, 16, BCRYPT_USE_SYSTEM_PREFERRED_RNG);
 #else
         std::ifstream urandom("/dev/urandom", std::ios::binary);
-        if (urandom) {
-            urandom.read(reinterpret_cast<char*>(randBytes), 16);
-        } else {
+        bool filled = urandom &&
+            urandom.read(reinterpret_cast<char*>(randBytes), 16) &&
+            urandom.gcount() == 16;
+        if (!filled) {
             auto seed = std::chrono::steady_clock::now().time_since_epoch().count();
             std::mt19937 rng(static_cast<unsigned>(seed ^ reinterpret_cast<uintptr_t>(&meta)));
             for (int i = 0; i < 16; i++)
@@ -821,12 +822,9 @@ GoogleDriveProvider::UploadStatus GoogleDriveProvider::UploadOrUpdate(
         std::string("Content-Type: multipart/related; boundary=") + boundary};
 
     HttpResp r;
-    static thread_local std::mt19937 rng{std::random_device{}()};
     for (int attempt = 0; attempt < 5; ++attempt) {
         if (attempt > 0) {
-            int baseMs = 1000 * (1 << (attempt - 1)); // 1s, 2s, 4s, 8s
-            int jitter = std::uniform_int_distribution<int>(0, baseMs / 2)(rng);
-            int delayMs = baseMs + jitter;
+            int delayMs = CloudBackoffDelayMs(attempt - 1);
             LOG("[GDrive] Upload backoff attempt %d, waiting %dms", attempt + 1, delayMs);
             std::this_thread::sleep_for(std::chrono::milliseconds(delayMs));
             token = GetAccessToken();
@@ -891,7 +889,7 @@ GoogleDriveProvider::UploadStatus GoogleDriveProvider::ResumableUpload(
     HttpResp initResp;
     for (int attempt = 0; attempt < 3; ++attempt) {
         if (attempt > 0) {
-            std::this_thread::sleep_for(std::chrono::seconds(attempt));
+            std::this_thread::sleep_for(std::chrono::milliseconds(CloudBackoffDelayMs(attempt - 1)));
             token = GetAccessToken();
             if (token.empty()) return UploadStatus::Error;
             initHdrs[0] = "Authorization: Bearer " + token;
@@ -899,8 +897,8 @@ GoogleDriveProvider::UploadStatus GoogleDriveProvider::ResumableUpload(
         ThrottleApiCall();
         initResp = Request(method, "www.googleapis.com", initPath, metaJson, initHdrs);
         if (!IsRateLimited(initResp.status, initResp.body)) break;
-        LOG("[GDrive] Rate limited (resumable init attempt %d), backing off %ds",
-            attempt + 1, attempt + 1);
+        LOG("[GDrive] Rate limited (resumable init attempt %d), backing off",
+            attempt + 1);
     }
 
     if (initResp.status == 404 && !existingId.empty()) {
@@ -930,7 +928,7 @@ GoogleDriveProvider::UploadStatus GoogleDriveProvider::ResumableUpload(
     HttpResp dataResp;
     for (int attempt = 0; attempt < 3; ++attempt) {
         if (attempt > 0) {
-            std::this_thread::sleep_for(std::chrono::seconds(attempt * 2));
+            std::this_thread::sleep_for(std::chrono::milliseconds(CloudBackoffDelayMs(attempt - 1)));
         }
         ThrottleApiCall();
         dataResp = RequestUrl("PUT", sessionUrl, dataBody, dataHdrs);
@@ -1222,7 +1220,7 @@ bool GoogleDriveProvider::UploadBatch(const std::vector<UploadItem>& items) {
     pool.reserve(workerCount);
 
     // Plain spawn-then-join worker pool. BMainLoop responsiveness is handled by the
-    // CompleteBatch handler (PumpUntil at the active-coroutine level), not here -- the
+    // CompleteBatch handler (PollUntil at the active-coroutine level), not here -- the
     // coroutine is inactive this deep, so a yield would corrupt it.
     for (size_t t = 0; t < workerCount; ++t) pool.emplace_back(worker);
     for (auto& th : pool) th.join();

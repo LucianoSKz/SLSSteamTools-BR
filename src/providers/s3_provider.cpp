@@ -179,16 +179,13 @@ HttpUtil::HttpResp S3Provider::SignedRequest(
         payloadHash = "UNSIGNED-PAYLOAD";
 
     static constexpr int kMaxAttempts = 5;
-    static thread_local std::mt19937 rng{std::random_device{}()};
 
     std::string url = m_scheme + "://" + m_host + canonicalUri;
     if (!canonicalQuery.empty()) url += "?" + canonicalQuery;
 
     for (int attempt = 0; attempt < kMaxAttempts; ++attempt) {
         if (attempt > 0) {
-            int baseMs = 1000 * (1 << (attempt - 1));
-            int jitter = std::uniform_int_distribution<int>(0, baseMs / 2)(rng);
-            std::this_thread::sleep_for(std::chrono::milliseconds(baseMs + jitter));
+            std::this_thread::sleep_for(std::chrono::milliseconds(CloudBackoffDelayMs(attempt - 1)));
         }
 
         std::string amzDate, dateStamp;

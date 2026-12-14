@@ -18,6 +18,10 @@
 // Read/reset per batch in UploadBatch for throughput telemetry.
 extern std::atomic<uint64_t> g_rateLimitHits;
 
+// Shared provider retry backoff: retryIndex 0 = first retry (1s base, doubling
+// to a 16s cap, plus up to 50% jitter). Returns the delay in ms to sleep.
+int CloudBackoffDelayMs(int retryIndex);
+
 // Max bytes in flight in UploadBatch (config.json "upload_inflight_mb", default
 // 24 MB). Lower keeps each large blob above the request receive timeout.
 extern std::atomic<uint64_t> g_uploadInFlightCapBytes;

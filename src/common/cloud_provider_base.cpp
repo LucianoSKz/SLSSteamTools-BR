@@ -238,6 +238,15 @@ HttpResp CloudProviderBase::AuthenticatedGetWithRedirect(const std::string& path
 
 // ── API request with retry ─────────────────────────────────────────────────
 
+int CloudBackoffDelayMs(int retryIndex) {
+    if (retryIndex < 0) retryIndex = 0;
+    if (retryIndex > 4) retryIndex = 4;
+    static thread_local std::mt19937 rng{std::random_device{}()};
+    int baseMs = 1000 << retryIndex;   // 1s, 2s, 4s, 8s, 16s
+    int jitter = std::uniform_int_distribution<int>(0, baseMs / 2)(rng);
+    return baseMs + jitter;
+}
+
 HttpResp CloudProviderBase::ApiGet(const std::string& path) {
     return ApiRequest("GET", path, {}, {});
 }
@@ -248,14 +257,11 @@ HttpResp CloudProviderBase::ApiRequest(const char* method, const std::string& pa
     // Exponential backoff with jitter: base 1s, factor 2x, up to 5 attempts.
     // Retries on rate-limit (429 / 403+rateLimitExceeded) AND timeout (HTTP 0).
     static constexpr int kMaxAttempts = 3;
-    static thread_local std::mt19937 rng{std::random_device{}()};
 
     HttpResp lastResp;
     for (int attempt = 0; attempt < kMaxAttempts; ++attempt) {
         if (attempt > 0) {
-            int baseMs = 1000 * (1 << (attempt - 1)); // 1s, 2s, 4s, 8s
-            int jitter = std::uniform_int_distribution<int>(0, baseMs / 2)(rng);
-            int delayMs = baseMs + jitter;
+            int delayMs = CloudBackoffDelayMs(attempt - 1);
             LOG("%s Backoff %s %s: attempt %d, waiting %dms",
                 LogTag(), method, path.c_str(), attempt + 1, delayMs);
             std::this_thread::sleep_for(std::chrono::milliseconds(delayMs));
