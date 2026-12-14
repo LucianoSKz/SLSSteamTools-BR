@@ -371,7 +371,13 @@ static const uint8_t* FindBytes64(const uint8_t* base, size_t size, const uint8_
 // slot - 8) -> [0, typeinfo] header -> first virtual function.
 static uintptr_t FindVtableByRttiName(uintptr_t base, size_t size, const char* name) {
     const uint8_t* b = (const uint8_t*)base;
-    const uint8_t* nameAddr = FindBytes64(b, size, (const uint8_t*)name, strlen(name));
+    // Standalone TI name only: the same text also occurs inside the
+    // CProtoBufMsg<...> wrapper name, which is not preceded by a NUL.
+    const uint8_t* nameAddr = nullptr;
+    for (const uint8_t* p = FindBytes64(b, size, (const uint8_t*)name, strlen(name)); p;
+         p = FindBytes64(p + 1, (size_t)(b + size - (p + 1)), (const uint8_t*)name, strlen(name))) {
+        if ((p == b || p[-1] == 0) && p[strlen(name)] == 0) { nameAddr = p; break; }
+    }
     if (!nameAddr) return 0;
     const uintptr_t want = (uintptr_t)nameAddr;
     const uint8_t* cursor = b;
@@ -441,7 +447,8 @@ static void InstallSerializeObserver64(uintptr_t steamclientBase, size_t steamcl
                                                "21CMsgClientGamesPlayed");
     g_vtableStoreStats2 = FindVtableByRttiName(steamclientBase, steamclientSize,
                                                "25CMsgClientStoreUserStats2");
-    if (!g_vtableGamesPlayed || !g_vtableStoreStats2) { fail("message vtables not found"); return; }
+    if (!g_vtableGamesPlayed) { fail("GamesPlayed vtable not found"); return; }
+    if (!g_vtableStoreStats2) { fail("StoreUserStats2 vtable not found"); return; }
     uint8_t* target = (uint8_t*)g_serializeToArray64;
     static const uint8_t kPrologue[] = {0x41, 0x55, 0x41, 0x54, 0x55, 0x48, 0x63, 0xEA,
                                         0x48, 0x01, 0xF5, 0x48, 0x83, 0xEC, 0x70};
