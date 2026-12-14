@@ -7,6 +7,11 @@
 #include "cloud_metadata_paths.h"
 #include "app_state.h"
 #include "local_metadata_store.h"
+#include "local_disk_provider.h"
+#include "s3_provider.h"
+#include "r2_provider.h"
+#include "google_drive_provider.h"
+#include "onedrive_provider.h"
 
 #include <cstdio>
 #include <cstring>
@@ -1019,6 +1024,84 @@ void TestHttpForeignProcessRejected() {
 
 } // namespace
 
+void TestPruneStaleCloudStaging() {
+    Reset();
+    uint64_t now = (uint64_t)std::time(nullptr);
+    std::string stale = "4242/570/staging/9001/blobs/save.dat";
+    std::string fresh = "4242/570/staging/9002/blobs/save.dat";
+    std::string unknown = "4242/570/staging/9003/blobs/save.dat";
+    std::string plainOld = "4242/570/blobs/old.dat";
+    g_provider->Put(stale, "S");
+    g_provider->Put(fresh, "F");
+    g_provider->Put(unknown, "U");
+    g_provider->Put(plainOld, "O");
+    g_provider->mtimes[stale] = now - 90000;    // > 24h staging TTL
+    g_provider->mtimes[fresh] = now - 100;
+    g_provider->mtimes.erase(unknown);           // modifiedTime 0 -> kept
+    g_provider->mtimes[plainOld] = now - 90000;  // old but not staging -> kept
+
+    CloudStorage::SyncAllFromCloud(kAccount);
+    CHECK0(!g_provider->Has(stale));
+    CHECK0(g_provider->Has(fresh));
+    CHECK0(g_provider->Has(unknown));
+    CHECK0(g_provider->Has(plainOld));
+}
+
+void TestPruneStaleConflictCopiesOnInit() {
+    Reset();
+    CloudStorage::Shutdown();
+    namespace fs = std::filesystem;
+    std::error_code ec;
+    fs::path conflicts = g_root / "conflicts" / "4242" / "777";
+    fs::create_directories(conflicts, ec);
+    auto oldFile = conflicts / "save.conflict.old";
+    auto freshFile = conflicts / "save.conflict.new";
+    { std::ofstream f(oldFile); f << "OLD"; }
+    { std::ofstream f(freshFile); f << "NEW"; }
+    auto now = fs::file_time_type::clock::now();
+    fs::last_write_time(oldFile, now - std::chrono::hours(24 * 31), ec);
+    fs::last_write_time(freshFile, now, ec);
+
+    // Re-Init the way Reset() does (HttpServer from Reset keeps running;
+    // the next test's Reset stops and restarts everything anyway).
+    LocalStorage::Init((g_root / "storage").string() + "/");
+    LocalMetadataStore::Init((g_root / "storage").string() + "/");
+    auto fake = std::make_unique<FakeProvider>();
+    g_provider = fake.get();
+    CloudStorage::Init(g_root.string() + "/", std::move(fake));
+
+    CHECK0(!fs::exists(oldFile));
+    CHECK0(fs::exists(freshFile));
+}
+
+void TestNotifyAuthFailureSmoke() {
+    Reset();
+    g_provider->Put("probe.txt", "1");
+    CloudStorage::NotifyAuthFailure("fake");
+    CloudStorage::NotifyAuthFailure("fake"); // once_flag: second call no-ops
+    CHECK0(g_provider->Has("probe.txt"));
+}
+
+void TestCreateCloudProviderFactory() {
+    auto p1 = CreateCloudProvider("folder");
+    CHECK0(p1 && dynamic_cast<LocalDiskProvider*>(p1.get()));
+    auto p2 = CreateCloudProvider("LOCAL");
+    CHECK0(p2 && dynamic_cast<LocalDiskProvider*>(p2.get()));
+    auto p3 = CreateCloudProvider("local");
+    CHECK0(p3 && dynamic_cast<LocalDiskProvider*>(p3.get()));
+    auto p4 = CreateCloudProvider("s3");
+    CHECK0(p4 && dynamic_cast<S3Provider*>(p4.get()));
+    CHECK0(p4 && !dynamic_cast<R2Provider*>(p4.get()));
+    auto p5 = CreateCloudProvider("r2");
+    CHECK0(p5 && dynamic_cast<R2Provider*>(p5.get()));
+    auto p6 = CreateCloudProvider("gdrive");
+    CHECK0(p6 && dynamic_cast<GoogleDriveProvider*>(p6.get()));
+    auto p7 = CreateCloudProvider("OneDrive");
+    CHECK0(p7 && dynamic_cast<OneDriveProvider*>(p7.get()));
+    CHECK0(CreateCloudProvider("bogus") == nullptr);
+    CHECK0(CreateCloudProvider("") == nullptr);
+}
+
 int main(int argc, char** argv) {
     std::signal(SIGPIPE, SIG_IGN);
     g_root = std::filesystem::temp_directory_path() / "cr_cloud_storage_tests";
@@ -1070,6 +1153,10 @@ int main(int argc, char** argv) {
     run("HttpMaxUpload", TestHttpMaxUpload);
     run("HttpZeroByteUpload", TestHttpZeroByteUpload);
     run("HttpForeignProcessRejected", TestHttpForeignProcessRejected);
+    run("PruneStaleCloudStaging", TestPruneStaleCloudStaging);
+    run("PruneStaleConflictCopiesOnInit", TestPruneStaleConflictCopiesOnInit);
+    run("NotifyAuthFailureSmoke", TestNotifyAuthFailureSmoke);
+    run("CreateCloudProviderFactory", TestCreateCloudProviderFactory);
 
     HttpServer::Stop();
     CloudStorage::Shutdown();
