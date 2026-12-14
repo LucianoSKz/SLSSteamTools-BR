@@ -339,6 +339,14 @@ static bool ParseIntoMessage(void* msg, const uint8_t* data, size_t len) {
 #endif
 }
 
+#if defined(__x86_64__)
+// LivePlaytime expects the 32-bit-shaped parse fn; ParseIntoMessage adds
+// Clear() + crash guard around the 64-bit helper.
+static int ParseForLivePlaytime(void* msg, const void* data, int len) {
+    return ParseIntoMessage(msg, (const uint8_t*)data, (size_t)len) ? 1 : 0;
+}
+#endif
+
 #if !defined(__x86_64__)
 // Serialize a protobuf body object into a thread-local buffer for the
 // GamesPlayed observer (runs on Steam's network thread).
@@ -481,9 +489,10 @@ static void InstallSerializeObserver64(uintptr_t steamclientBase, size_t steamcl
 void CloudHooks::InstallGamesPlayedObserver(uintptr_t steamclientBase, size_t steamclientSize) {
 #if defined(__x86_64__)
     InstallSerializeObserver64(steamclientBase, steamclientSize);
-    // LivePlaytime drives 32-bit steamclient internals only; on 64-bit the
-    // playtime reaches the client on the next boot's GetLastPlayedTimes.
-    LOG("[Stats] LivePlaytime: live UI push unavailable on 64-bit; playtime applies on next boot");
+    if (LivePlaytime::Resolve(steamclientBase, steamclientSize, &ParseForLivePlaytime))
+        LivePlaytime::InstallUserCapture();
+    else
+        LOG("[Stats] LivePlaytime: live UI push unavailable on 64-bit; playtime applies on next boot");
 #else
     if (!g_serializeToArray) {
         LOG("[GamesPlayed] serializer not resolved -- playtime tracking disabled");
@@ -721,6 +730,14 @@ static void EnsureInitialized() {
                 uint32_t accountId = CloudIntercept::GetAccountId();
                 if (accountId == 0) return {};
                 return CloudStorage::ListLegacyPlaytimeAppIds(accountId);
+            },
+            // listLegacy: one List of the account root replaces per-app stats.json GETs at seed.
+            []() -> std::vector<uint32_t> {
+                CloudStorage::InflightSyncScope guard;
+                if (!guard.entered) return {};
+                uint32_t accountId = CloudIntercept::GetAccountId();
+                if (accountId == 0) return {};
+                return CloudStorage::ListLegacyStatAppIds(accountId);
             });
         // Track playtime/stats for namespace (lua) apps only -- real owned games
         // must never have their playtime recorded or synced.
