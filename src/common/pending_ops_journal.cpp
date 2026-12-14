@@ -107,6 +107,9 @@ bool SaveStateUnlocked(uint32_t accountId, uint32_t appId,
     if (entries.empty() && !currentSession.has_value()) {
         std::error_code ec;
         std::filesystem::remove(FileUtil::Utf8ToPath(PendingPath(accountId, appId)), ec);
+        if (ec)
+            LOG("[Journal] Cannot remove %s: %s",
+                PendingPath(accountId, appId).c_str(), ec.message().c_str());
         return true;
     }
 
@@ -118,8 +121,13 @@ bool SaveStateUnlocked(uint32_t accountId, uint32_t appId,
             path.c_str(), ec.message().c_str());
         return false;
     }
-    return FileUtil::AtomicWriteText(path,
-        Json::Stringify(BuildRootValue(entries, currentSession)));
+    if (!FileUtil::AtomicWriteText(path,
+            Json::Stringify(BuildRootValue(entries, currentSession)))) {
+        LOG("[Journal] Failed to persist pending ops for account %u app %u: %s",
+            accountId, appId, path.c_str());
+        return false;
+    }
+    return true;
 }
 
 void ReplaceOrAppendOperation(std::vector<Entry>& entries, const Entry& entry) {

@@ -723,8 +723,9 @@ bool PublishCloudState(uint32_t accountId, uint32_t appId,
         std::string cnStr = std::to_string(state.cn);
         std::string cnPath = CloudMetadataPath(accountId, appId,
             CloudIntercept::kCNFilename);
-        g_stateProvider->Upload(cnPath,
-            reinterpret_cast<const uint8_t*>(cnStr.data()), cnStr.size());
+        if (!g_stateProvider->Upload(cnPath,
+                reinterpret_cast<const uint8_t*>(cnStr.data()), cnStr.size()))
+            LOG("[AppState] PublishCloudState app %u: CN probe upload failed", appId);
     }
 
     // A local mutation just landed: the serve cache's snapshot is now stale.
