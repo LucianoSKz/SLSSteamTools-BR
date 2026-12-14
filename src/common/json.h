@@ -22,7 +22,11 @@ struct Value {
     bool has(const std::string& key) const;
 
     const std::string& str() const { return strVal; }
-    int64_t integer() const { return (int64_t)numVal; }
+    int64_t integer() const {
+        // JSON can encode 1e999 (inf); out-of-range float-to-int is UB.
+        if (!(numVal >= -9223372036854775808.0 && numVal < 9223372036854775808.0)) return 0;
+        return (int64_t)numVal;
+    }
     double number() const { return numVal; }
     bool boolean() const { return boolVal; }
     size_t size() const;

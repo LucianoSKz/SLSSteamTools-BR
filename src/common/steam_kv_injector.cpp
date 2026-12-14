@@ -835,7 +835,8 @@ static void* ResolveAppInfo(void* cache, uint32_t appId) {
     if (rootIdx < 0 || !nodes) return nullptr;
 
     int32_t idx = rootIdx;
-    while (idx >= 0) {
+    // A malformed tree would otherwise loop forever or walk out of memory.
+    for (int32_t guard = 0; idx >= 0 && guard < 1000000; ++guard) {
         uint8_t* node = nodes + static_cast<size_t>(idx) * 24;
         uint32_t nodeAppId = *reinterpret_cast<uint32_t*>(node + 16);
         if (appId < nodeAppId) {
