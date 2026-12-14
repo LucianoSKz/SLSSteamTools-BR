@@ -2356,6 +2356,14 @@ static void MigrateLegacyPlaytimeBins(const std::vector<uint32_t>& appIds) {
 }
 
 void SeedApps(const std::vector<uint32_t>& appIds) {
+    auto seedT = std::chrono::steady_clock::now();
+    auto seedMark = [&](const char* phase) {
+        auto now = std::chrono::steady_clock::now();
+        LOG("[Stats] SeedApps %s: %lld ms", phase,
+            (long long)std::chrono::duration_cast<std::chrono::milliseconds>(now - seedT).count());
+        seedT = now;
+    };
+    seedMark("enter");
     // Wait for g_diskAccountId so disk I/O is account-scoped (bg thread, safe to block).
     if (g_diskAccountId == 0) {
         uint32_t acct = 0;
@@ -2375,26 +2383,31 @@ void SeedApps(const std::vector<uint32_t>& appIds) {
         }
         ResetForAccountSwitch(acct);
     }
+    seedMark("account ready");
     // Reconcile playtime from localconfig.vdf for the CURRENT account only.
     // Deferred from Init (where accountId is unknown) to here (post-login).
     {
         std::lock_guard<std::mutex> lock(g_mutex);
         ReconcileLocalConfig(g_steamPath);
-    }
+    }    seedMark("reconcile localconfig");
     // One network read for the whole account, not one per app. GetOrCreate then
     // reads each app's entry from the cached blob (no further network).
     RefreshCloudBlobCache();
+    seedMark("cloud blob pull");
     // Recover stats stranded under the old per-app cloud layout.
     std::vector<uint32_t> eligible;
     for (uint32_t appId : appIds)
         if (appId && IsEligible(appId)) eligible.push_back(appId);
     MigrateLegacyBlobs(eligible);
+    seedMark("legacy blobs");
     // Recover playtime from the very first 2.2.x per-app .bin format (local+cloud).
     MigrateLegacyPlaytimeBins(eligible);
+    seedMark("legacy playtime");
     for (uint32_t appId : eligible) {
         if (!IsEligible(appId)) continue;
         GetOrCreate(appId);  // merges cached cloud blob + imports native + loads local
     }
+    seedMark("get-or-create+imports");
     // Write .bin files for SLSsteam's NO_CONNECTION fallback.
     {
         std::lock_guard<std::mutex> lock(g_mutex);
@@ -2405,12 +2418,15 @@ void SeedApps(const std::vector<uint32_t>& appIds) {
                 ExportNativeStats(appId, it->second);
         }
     }
+    seedMark("export native");
     // Drain every write queued during seeding (fsync off-lock, per app).
     for (uint32_t appId : appIds)
         if (appId) DrainPendingWrites(appId);
+    seedMark("drain writes");
     // SeedApps also materializes imported native stats; flush the account blob
     // once so newly-seeded local stats reach the cloud.
     PushAccountBlobIfDirty();
+    seedMark("push account blob");
 
     // Signal waiters (HandleGetUserStats blocks until seed completes).
     g_seedDone.store(true, std::memory_order_release);
