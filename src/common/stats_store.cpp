@@ -13,6 +13,7 @@ extern "C" void CR_SetCrashContext(const char* hook, const char* method, unsigne
 #include <chrono>
 #include <algorithm>
 #include <cstring>
+#include <ctime>
 #include <thread>
 #include <unistd.h>
 #include <unordered_set>
@@ -1288,6 +1289,24 @@ static constexpr uint32_t kMaxPlausiblePlaytimeMinutes = 13u * 1000u * 1000u; //
 static constexpr uint32_t kSecondsPerDay = 24u * 60 * 60;
 static constexpr uint32_t kTwoWeekDays = 14;
 
+// Day bucket index in LOCAL time (Steam buckets by local day; UTC put BRT
+// evenings into the next day). Days-from-civil, exact across DST.
+static uint32_t LocalDayIndex(uint32_t nowUnix) {
+    time_t t = (time_t)nowUnix;
+    struct tm lt = {};
+    if (!localtime_r(&t, &lt)) return nowUnix / kSecondsPerDay;
+    int y = lt.tm_year + 1900;
+    unsigned m = (unsigned)(lt.tm_mon + 1);
+    unsigned d = (unsigned)lt.tm_mday;
+    y -= m <= 2;
+    int era = (y >= 0 ? y : y - 399) / 400;
+    unsigned yoe = (unsigned)(y - era * 400);
+    unsigned doy = (153 * (m > 2 ? m - 3 : m + 9) + 2) / 5 + d - 1;
+    unsigned doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    int64_t days = (int64_t)era * 146097 + (int64_t)doe - 719468;
+    return days > 0 ? (uint32_t)days : 0;
+}
+
 // Drop day buckets outside the rolling two-week window and sum what remains. A
 // day survives while any part of it is inside the window, so the total is never
 // short by a partial day. Returns the surviving minutes.
@@ -1298,15 +1317,13 @@ static constexpr uint32_t kTwoWeekDays = 14;
 // without bound -- the exact failure this derivation exists to avoid. One day of
 // slack absorbs timezone and rounding skew.
 static uint32_t PruneAndSumRecentDays(PlaytimeData& pt) {
-    uint32_t now = NowUnix();
-    uint64_t cutoff = (now > kTwoWeekDays * kSecondsPerDay)
-        ? (uint64_t)now - kTwoWeekDays * kSecondsPerDay : 0;
-    uint32_t maxDay = now / kSecondsPerDay + 1;
+    const uint32_t today = LocalDayIndex(NowUnix());
+    const uint32_t minDay = today >= kTwoWeekDays ? today - kTwoWeekDays : 0;
+    const uint32_t maxDay = today + 1;   // one day of slack, as before
     uint64_t total = 0;
     for (auto& [dev, dp] : pt.perDevice) {
         for (auto it = dp.days.begin(); it != dp.days.end(); ) {
-            uint64_t dayEnd = (uint64_t)it->first * kSecondsPerDay + kSecondsPerDay;
-            if (dayEnd <= cutoff || it->first > maxDay) {
+            if (it->first < minDay || it->first > maxDay) {
                 it = dp.days.erase(it);
             } else {
                 total += it->second;
@@ -1386,7 +1403,7 @@ static void AccrueLocalPlaytime(PlaytimeData& pt, uint32_t minutes) {
     // aged out later. Attributed to the day the session ended; a session spanning
     // midnight lands wholly on the later day, which the window tolerates.
     if (minutes > 0) {
-        uint32_t today = NowUnix() / kSecondsPerDay;
+        uint32_t today = LocalDayIndex(NowUnix());
         uint64_t sum = (uint64_t)mine.days[today] + minutes;
         mine.days[today] = sum > kMaxPlausiblePlaytimeMinutes
             ? kMaxPlausiblePlaytimeMinutes : (uint32_t)sum;
@@ -2172,7 +2189,14 @@ static void MigrateLegacyBlobs(const std::vector<uint32_t>& appIds) {
     // A root List was tried and measured at ~95s on Drive (recursive walk);
     // markers bound the cost to kMaxTries boots instead. Marker contents:
     // "done" = recovered or exhausted; a number = empty pulls so far.
-    fs::path markerDir = FileUtil::Utf8ToPath(g_storageRoot) / ".legacy_blobs_v1";
+    // Per-account markers: the blobs they gate live under stats/<accountId>/,
+    // so a global "done" would silently skip another account's legacy data.
+    std::string acctDir = AccountStatsDir();
+    if (acctDir.empty()) {
+        LOG("[Stats] legacy blob migration skipped: no account yet");
+        return;
+    }
+    fs::path markerDir = FileUtil::Utf8ToPath(acctDir) / ".legacy_blobs_v1";
     std::error_code ec;
     fs::create_directories(markerDir, ec);
     if (ec) {
@@ -2283,9 +2307,15 @@ static void ApplyLegacyPlaytime(uint32_t appId, uint32_t mins,
 static void MigrateLegacyPlaytimeBins(const std::vector<uint32_t>& appIds) {
     std::error_code ec;
 
-    // Pass 1: global marker for local scan. Pass 2: per-app markers for cloud.
-    fs::path donePath = FileUtil::Utf8ToPath(g_storageRoot) / ".legacy_playtime_migrated_v2";
-    fs::path cloudMarkerDir = FileUtil::Utf8ToPath(g_storageRoot) / ".legacy_pt_cloud_v2";
+    // Pass 1: per-account marker for the local scan. Pass 2: per-app cloud
+    // markers, also per-account (the .bin data is account-scoped).
+    std::string acctDir = AccountStatsDir();
+    if (acctDir.empty()) {
+        LOG("[Stats] legacy playtime migration skipped: no account yet");
+        return;
+    }
+    fs::path donePath = FileUtil::Utf8ToPath(acctDir) / ".legacy_playtime_migrated_v2";
+    fs::path cloudMarkerDir = FileUtil::Utf8ToPath(acctDir) / ".legacy_pt_cloud_v2";
     bool pass1Done = fs::exists(donePath, ec);
 
     // Pass 1: local .bin files (fast, no network). Only process the CURRENT

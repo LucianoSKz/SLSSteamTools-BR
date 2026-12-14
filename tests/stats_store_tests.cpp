@@ -838,8 +838,8 @@ void TestRetryNativeImportsAfterLogin() {
 void TestLegacyPlaytimeListSkipsAbsentPulls() {
   const std::string bin =
       "{\"Playtime\":\"120\",\"LastPlayed\":\"1700000000\",\"Playtime2wks\":\"30\"}";
-  auto marker = [] {
-    return g_h.storage / "stats" / ".legacy_pt_cloud_v2" / "777";
+  auto marker = [](uint32_t acct) {
+    return g_h.storage / "stats" / std::to_string(acct) / ".legacy_pt_cloud_v2" / "777";
   };
   int pulls = 0;
   auto setProvider = [&](bool listed) {
@@ -855,7 +855,7 @@ void TestLegacyPlaytimeListSkipsAbsentPulls() {
   setProvider(false);
   SeedApps({777});
   CHECK0(pulls == 0);  // absent from listing: no per-app cloud GET
-  CHECK0(ReadText(marker()) == "1");  // one empty try burned; retry next seed
+  CHECK0(ReadText(marker(g_h.account)) == "1");  // one empty try burned; retry next seed
   EndTest();
 
   BeginTest("legacylist2");
@@ -863,7 +863,7 @@ void TestLegacyPlaytimeListSkipsAbsentPulls() {
   setProvider(true);
   SeedApps({777});
   CHECK0(pulls == 1);  // listed: exactly one pull, then recovered
-  CHECK0(ReadText(marker()) == "done");
+  CHECK0(ReadText(marker(g_h.account)) == "done");
   auto snap = Snapshot(777);
   CHECK0(snap.playtime.minutesForever == 120);
   EndTest();
@@ -875,15 +875,15 @@ void TestLegacyBlobMarkersBoundPulls() {
       "{\"minutes_forever\":42,\"minutes_2weeks\":0,\"last_played\":500,"
       "\"windows\":0,\"mac\":0,\"linux\":42,"
       "\"per_device\":{\"devA\":{\"windows\":0,\"mac\":0,\"linux\":42}}}");
-  auto marker = [] {
-    return g_h.storage / "stats" / ".legacy_blobs_v1" / "777";
+  auto marker = [](uint32_t acct) {
+    return g_h.storage / "stats" / std::to_string(acct) / ".legacy_blobs_v1" / "777";
   };
   int pulls = 0;
   auto setProvider = [&](const std::string& body) {
     StatsStore::SetCloudProvider(
         [](std::unordered_map<uint32_t, std::string>&) { return true; },
         [](const std::unordered_map<uint32_t, std::string>&) { return true; },
-        [&](uint32_t) { ++pulls; return body; });
+        [&, body](uint32_t) { ++pulls; return body; });
   };
 
   // Absent blob: one pull per seed until tries exhaust, then never again.
@@ -891,7 +891,12 @@ void TestLegacyBlobMarkersBoundPulls() {
   setProvider("");
   for (int seed = 0; seed < 9; ++seed) SeedApps({777});
   CHECK0(pulls == 8);
-  CHECK0(ReadText(marker()) == "done");
+  CHECK0(ReadText(marker(g_h.account)) == "done");
+  // Markers are per-account: a second account must not inherit "done".
+  CHECK0(ResetForAccountSwitch(9999));
+  SeedApps({777});
+  CHECK0(pulls == 9);
+  CHECK0(ReadText(marker(9999)) == "1");
   EndTest();
 
   // Present blob: pulled once, migrated, marked done.
@@ -900,7 +905,7 @@ void TestLegacyBlobMarkersBoundPulls() {
   setProvider(legacy);
   SeedApps({777});
   CHECK0(pulls == 1);
-  CHECK0(ReadText(marker()) == "done");
+  CHECK0(ReadText(marker(g_h.account)) == "done");
   auto snap = Snapshot(777);
   CHECK0(snap.playtime.minutesForever == 42);
   EndTest();
