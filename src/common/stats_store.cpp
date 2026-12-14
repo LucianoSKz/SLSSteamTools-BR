@@ -50,6 +50,8 @@ static CloudPullLegacyFn g_cloudPullLegacy;
 static CloudPullLegacyPlaytimeFn g_cloudPullLegacyPlaytime;
 // Lists appIds with a legacy playtime blob present; null = per-app pulls only.
 static CloudListLegacyPlaytimeFn g_cloudListLegacyPlaytime;
+// Lists appIds with a legacy per-app stats blob present; null = per-app pulls only.
+static CloudListLegacyFn g_cloudListLegacy;
 
 // Cached account blob (appId -> stats JSON). Guarded by g_mutex.
 static std::unordered_map<uint32_t, std::string> g_cloudBlobByApp;
@@ -208,13 +210,15 @@ static std::mutex& g_pushInFlightMutex = *new std::mutex();
 void SetCloudProvider(CloudPullAllFn pullAll, CloudPushAllFn pushAll,
                       CloudPullLegacyFn pullLegacy,
                       CloudPullLegacyPlaytimeFn pullLegacyPlaytime,
-                      CloudListLegacyPlaytimeFn listLegacyPlaytime) {
+                      CloudListLegacyPlaytimeFn listLegacyPlaytime,
+                      CloudListLegacyFn listLegacy) {
     std::lock_guard<std::mutex> lock(g_mutex);
     g_cloudPullAll = std::move(pullAll);
     g_cloudPushAll = std::move(pushAll);
     g_cloudPullLegacy = std::move(pullLegacy);
     g_cloudPullLegacyPlaytime = std::move(pullLegacyPlaytime);
     g_cloudListLegacyPlaytime = std::move(listLegacyPlaytime);
+    g_cloudListLegacy = std::move(listLegacy);
 }
 
 // Pull account blob into g_cloudBlobByApp. Caller must NOT hold g_mutex.
@@ -2154,16 +2158,27 @@ void ResetStats(uint32_t appId) {
 // Migrate legacy per-app blobs into the consolidated account blob.
 static void MigrateLegacyBlobs(const std::vector<uint32_t>& appIds) {
     CloudPullLegacyFn pullLegacy;
+    CloudListLegacyFn listLegacy;
     std::vector<uint32_t> missing;
     {
         std::lock_guard<std::mutex> lock(g_mutex);
         if (!g_cloudPullLegacy) return;
         pullLegacy = g_cloudPullLegacy;
+        listLegacy = g_cloudListLegacy;
         for (uint32_t appId : appIds) {
             if (appId == 0) continue;
             if (g_cloudBlobByApp.find(appId) == g_cloudBlobByApp.end())
                 missing.push_back(appId);
         }
+    }
+    // One listing replaces a per-app cloud GET for every known-absent app;
+    // a failed listing just defers the migration to the next seed.
+    if (listLegacy && !missing.empty()) {
+        std::unordered_set<uint32_t> present;
+        for (uint32_t listedApp : listLegacy()) present.insert(listedApp);
+        missing.erase(std::remove_if(missing.begin(), missing.end(),
+                                     [&](uint32_t id) { return !present.count(id); }),
+                      missing.end());
     }
     for (uint32_t appId : missing) {
         std::string legacy = pullLegacy(appId);   // network, off-lock

@@ -116,6 +116,9 @@ bool DownloadLegacyPlaytimeBlob(uint32_t accountId, uint32_t appId,
 // AppIds with a legacy Playtime/<appId>.bin present under the account-scope
 // blobs prefix (one List call). Empty when none listed or unavailable.
 std::vector<uint32_t> ListLegacyPlaytimeAppIds(uint32_t accountId);
+// AppIds with a legacy per-app stats.json present (<acct>/<appId>/stats.json,
+// one List of the account root). Empty when none listed or unavailable.
+std::vector<uint32_t> ListLegacyStatAppIds(uint32_t accountId);
 bool UploadCloudMetadataText(uint32_t accountId, uint32_t appId,
     const char* name, const std::string& content);
 // Queued (thread-safe) variant: serializes on the cloud work queue.

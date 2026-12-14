@@ -539,6 +539,23 @@ bool DownloadLegacyPlaytimeBlob(uint32_t accountId, uint32_t appId,
     return g_provider->Download(path, outData) && !outData.empty();
 }
 
+std::vector<uint32_t> ListLegacyStatAppIds(uint32_t accountId) {
+    std::vector<uint32_t> out;
+    if (!g_provider || !g_provider->IsAuthenticated()) return out;
+    const std::string prefix = std::to_string(accountId) + "/";
+    for (auto& fi : g_provider->List(prefix)) {
+        if (fi.path.rfind(prefix, 0) != 0) continue;
+        std::string rest = fi.path.substr(prefix.size());  // "<appId>/stats.json"
+        size_t slash = rest.find('/');
+        if (slash == std::string::npos || rest.substr(slash + 1) != "stats.json")
+            continue;
+        uint32_t appId = 0;
+        if (ParseU32(rest.substr(0, slash), appId) && appId != 0)
+            out.push_back(appId);
+    }
+    return out;
+}
+
 std::vector<uint32_t> ListLegacyPlaytimeAppIds(uint32_t accountId) {
     std::vector<uint32_t> out;
     if (!g_provider || !g_provider->IsAuthenticated()) return out;

@@ -21,10 +21,13 @@ using CloudPullLegacyFn = std::function<std::string(uint32_t appId)>;
 using CloudPullLegacyPlaytimeFn = std::function<std::string(uint32_t appId)>;
 // List appIds whose legacy Playtime/<appId>.bin exists (one cloud call).
 using CloudListLegacyPlaytimeFn = std::function<std::vector<uint32_t>()>;
+// List appIds whose legacy per-app stats.json exists (one cloud call).
+using CloudListLegacyFn = std::function<std::vector<uint32_t>()>;
 void SetCloudProvider(CloudPullAllFn pullAll, CloudPushAllFn pushAll,
                       CloudPullLegacyFn pullLegacy = nullptr,
                       CloudPullLegacyPlaytimeFn pullLegacyPlaytime = nullptr,
-                      CloudListLegacyPlaytimeFn listLegacyPlaytime = nullptr);
+                      CloudListLegacyPlaytimeFn listLegacyPlaytime = nullptr,
+                      CloudListLegacyFn listLegacy = nullptr);
 
 // Merge strategies for stat values (mirrors Steam's resolution_method + type_int).
 enum class StatMerge : uint8_t {

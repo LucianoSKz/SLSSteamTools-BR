@@ -870,6 +870,40 @@ void TestLegacyPlaytimeListSkipsAbsentPulls() {
 }
 
 
+void TestLegacyBlobListSkipsAbsentPulls() {
+  const std::string legacy = BuildJson("[]", "[]",
+      "{\"minutes_forever\":42,\"minutes_2weeks\":0,\"last_played\":500,"
+      "\"windows\":0,\"mac\":0,\"linux\":42,"
+      "\"per_device\":{\"devA\":{\"windows\":0,\"mac\":0,\"linux\":42}}}");
+  int pulls = 0;
+  auto setProvider = [&](bool listed) {
+    StatsStore::SetCloudProvider(
+        [](std::unordered_map<uint32_t, std::string>&) { return true; },
+        [](const std::unordered_map<uint32_t, std::string>&) { return true; },
+        [&](uint32_t) { ++pulls; return legacy; },
+        nullptr, nullptr,
+        [listed] { return listed ? std::vector<uint32_t>{777} : std::vector<uint32_t>{}; });
+  };
+
+  BeginTest("legacybloblist");
+  setProvider(false);
+  SeedApps({777});
+  CHECK0(pulls == 0);  // absent from listing: no per-app cloud GET
+  auto snap0 = Snapshot(777);
+  CHECK0(snap0.playtime.minutesForever == 0);
+  EndTest();
+
+  BeginTest("legacybloblist2");
+  pulls = 0;
+  setProvider(true);
+  SeedApps({777});
+  CHECK0(pulls == 1);  // listed: exactly one pull, migrated into the blob cache
+  auto snap = Snapshot(777);
+  CHECK0(snap.playtime.minutesForever == 42);
+  EndTest();
+}
+
+
 void TestDiskWriteFailureRetriedOnNextFlush() {
   BeginTest("diskfailretry");
   AppStats st{};
@@ -970,6 +1004,7 @@ int main(int argc, char** argv) {
   if (run("TestRetryNativeImportsAfterLogin")) TestRetryNativeImportsAfterLogin();
   if (run("TestDiskWriteFailureRetriedOnNextFlush")) TestDiskWriteFailureRetriedOnNextFlush();
   if (run("TestLegacyPlaytimeListSkipsAbsentPulls")) TestLegacyPlaytimeListSkipsAbsentPulls();
+  if (run("TestLegacyBlobListSkipsAbsentPulls")) TestLegacyBlobListSkipsAbsentPulls();
   if (run("TestConcurrentMutationsNeverLost")) TestConcurrentMutationsNeverLost();
 
   if (g_failures == 0) { std::printf("stats_store_tests: all tests passed\n"); return 0; }
