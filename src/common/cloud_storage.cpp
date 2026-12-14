@@ -1202,6 +1202,8 @@ std::vector<uint8_t> RetrieveBlob(uint32_t accountId, uint32_t appId,
 
     InflightSyncScope guard;
     const bool cloudActive = guard && g_provider;
+    const uint64_t rateLimitHitsAtStart =
+        g_rateLimitHits.load(std::memory_order_relaxed);
 
     // Account-scope: filename-addressed.
     if (cloudActive && appId == CloudIntercept::kAccountScopeAppId) {
@@ -1497,8 +1499,10 @@ std::vector<uint8_t> RetrieveBlob(uint32_t accountId, uint32_t appId,
         // a quota-saturated Drive list reports existing blobs as not found
         // (verified directly against the API). The quota window is per-minute,
         // so wait it out and resolve/download once more before failing the
-        // download Steam is waiting on (HttpServer thread).
-        if (retryAfterQuota) {
+        // download Steam is waiting on (HttpServer thread). Gated on a rate-limit
+        // hit observed during this call so genuine misses fail fast instead.
+        if (retryAfterQuota &&
+            g_rateLimitHits.load(std::memory_order_relaxed) != rateLimitHitsAtStart) {
             LOG("[CloudStorage] RetrieveBlob: cloud miss for %s, waiting out "
                 "the quota window and retrying once", filename.c_str());
             std::this_thread::sleep_for(std::chrono::seconds(35));
