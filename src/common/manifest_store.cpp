@@ -196,7 +196,6 @@ static bool SaveManifestImpl(uint32_t accountId, uint32_t appId,
         if (uploadMode == ManifestUploadMode::Sync) {
             InflightSyncScope guard;
             if (!guard) return false;
-            std::string cloudPath = CloudMetadataPath(accountId, appId, kManifestFilename);
             if (!UploadCloudMetadataText(accountId, appId, kManifestFilename, json)) {
                 LOG("[ManifestStore] %s app %u: synchronous cloud upload failed",
                     opName, appId);
