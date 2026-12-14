@@ -142,8 +142,10 @@ public:
 using SerializeToArray_t = void*(*)(void* msg, void* buffer);
 using ParseFromArray_t   = int(*)(void* msg, const void* data, int len);
 
+#if !defined(__x86_64__)
 static SerializeToArray_t g_serializeToArray = nullptr;
 static ParseFromArray_t   g_parseFromArray   = nullptr;
+#endif
 
 #if defined(__x86_64__)
 // On x86-64 the 2-arg wrapper the 32-bit path finds is inlined, so resolve the
@@ -336,6 +338,7 @@ static bool ParseIntoMessage(void* msg, const uint8_t* data, size_t len) {
 #endif
 }
 
+#if !defined(__x86_64__)
 // Serialize a protobuf body object into a thread-local buffer for the
 // GamesPlayed observer (runs on Steam's network thread).
 static const uint8_t* SerializeBodyTL(void* bodyObj, size_t* outLen) {
@@ -344,8 +347,17 @@ static const uint8_t* SerializeBodyTL(void* bodyObj, size_t* outLen) {
     if (outLen) *outLen = tlBuf.size();
     return tlBuf.empty() ? nullptr : tlBuf.data();
 }
+#endif
 
 void CloudHooks::InstallGamesPlayedObserver(uintptr_t steamclientBase, size_t steamclientSize) {
+#if defined(__x86_64__)
+    // shortcut: gamesplayed_hook.cpp is x86-32 only (pushad trampoline, 32-bit
+    // message offsets); port it before enabling playtime tracking on steamclient64.
+    (void)steamclientBase;
+    (void)steamclientSize;
+    LOG("[GamesPlayed] 64-bit steamclient: playtime tracking not implemented -- disabled");
+    return;
+#else
     if (!g_serializeToArray) {
         LOG("[GamesPlayed] serializer not resolved -- playtime tracking disabled");
         return;
@@ -358,6 +370,7 @@ void CloudHooks::InstallGamesPlayedObserver(uintptr_t steamclientBase, size_t st
 
     if (LivePlaytime::Resolve(steamclientBase, steamclientSize, g_parseFromArray))
         LivePlaytime::InstallUserCapture();
+#endif
 }
 
 static std::optional<CloudIntercept::RpcResult> DispatchCloudRpc(
