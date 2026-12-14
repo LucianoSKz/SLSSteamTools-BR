@@ -2150,383 +2150,283 @@ static std::string StripCasShaLeafName(std::string name) {
     return name;
 }
 
-static bool SyncFromCloudInner(uint32_t accountId, uint32_t appId, bool isSweep) {
-    if (!g_provider || !g_provider->IsAuthenticated()) return false;
-    // appId=0 is the account-scope sentinel; per-app reconcile must not run on it.
-    if (appId == CloudIntercept::kAccountScopeAppId) return false;
+// SyncFromCloudInner phase helpers (extracted; behavior unchanged).
+static bool SyncCloudCN(uint32_t accountId, uint32_t appId, bool isSweep,
+                        uint64_t& localCN, uint64_t& cloudCN, bool& cloudCNFound,
+                        bool& hadNewer, bool& cloudHadNewerCN) {
+    localCN = LocalStorage::GetChangeNumber(accountId, appId);
 
-    auto syncStart = std::chrono::steady_clock::now();
-    bool hadNewer = false;
-    bool cloudHadNewerCN = false;
-    bool cloudCNFound = false;
-    bool cloudRootTokensFound = false;
-    bool cloudFileTokensFound = false;
-    std::unordered_set<std::string> cloudFileTokenNames;
-    uint64_t localCN = 0;
-    uint64_t cloudCN = 0;
-    std::string storagePath = LocalStoragePath(accountId, appId);
-    {
-        std::error_code ec;
-        std::filesystem::create_directories(FileUtil::Utf8ToPath(storagePath), ec);
-        if (ec) {
-            LOG("[CloudStorage] SyncFromCloud app %u: failed to create local storage "
-                "dir %s: %s -- aborting sync", appId, storagePath.c_str(), ec.message().c_str());
-            return false;
-        }
-    }
-    std::unordered_set<std::string> originalRootTokens;
-    std::unordered_map<std::string, std::string> originalFileTokens;
-    std::unordered_set<std::string> mergedCloudRootTokens;
-    std::unordered_map<std::string, std::string> mergedCloudFileTokens;
-    bool haveOriginalTokenMetadata = false;
-    bool haveMergedCloudRootTokens = false;
-    bool haveMergedCloudFileTokens = false;
-    bool rolledBackNewerCloudState = false;
+    if (!SweepShouldYield(isSweep, "SyncFromCloud (pre-cn)")) return false;
 
-    // Sync CN: take max of local and cloud.
-    {
-        localCN = LocalStorage::GetChangeNumber(accountId, appId);
-
-        if (!SweepShouldYield(isSweep, "SyncFromCloud (pre-cn)")) return false;
-
-        std::vector<uint8_t> cloudData;
-        bool usedLegacyCN = false;
-        if (DownloadCloudMetadataWithLegacyFallback(accountId, appId,
-                kCNFilename, kLegacyCNFilename, cloudData, &usedLegacyCN)) {
-            cloudCNFound = true;
-            std::string s(cloudData.begin(), cloudData.end());
-            bool parsedCloudCN = false;
-            try {
-                cloudCN = std::stoull(s);
-                parsedCloudCN = true;
-            } catch (...) {}
-            if (usedLegacyCN) {
-                if (parsedCloudCN &&
-                    UploadCloudMetadataText(accountId, appId, kCNFilename, std::to_string(cloudCN))) {
-                    RemoveCloudMetadataIfPresent(accountId, appId, kLegacyCNFilename);
-                } else if (!parsedCloudCN) {
-                    LOG("[CloudStorage] SyncFromCloud app %u: legacy cloud CN was invalid; leaving legacy copy in place",
-                        appId);
-                } else {
-                    LOG("[CloudStorage] SyncFromCloud app %u: failed to migrate legacy cloud CN",
-                        appId);
-                }
-            } else {
+    std::vector<uint8_t> cloudData;
+    bool usedLegacyCN = false;
+    if (DownloadCloudMetadataWithLegacyFallback(accountId, appId,
+            kCNFilename, kLegacyCNFilename, cloudData, &usedLegacyCN)) {
+        cloudCNFound = true;
+        std::string s(cloudData.begin(), cloudData.end());
+        bool parsedCloudCN = false;
+        try {
+            cloudCN = std::stoull(s);
+            parsedCloudCN = true;
+        } catch (...) {}
+        if (usedLegacyCN) {
+            if (parsedCloudCN &&
+                UploadCloudMetadataText(accountId, appId, kCNFilename, std::to_string(cloudCN))) {
                 RemoveCloudMetadataIfPresent(accountId, appId, kLegacyCNFilename);
+            } else if (!parsedCloudCN) {
+                LOG("[CloudStorage] SyncFromCloud app %u: legacy cloud CN was invalid; leaving legacy copy in place",
+                    appId);
+            } else {
+                LOG("[CloudStorage] SyncFromCloud app %u: failed to migrate legacy cloud CN",
+                    appId);
             }
-        }
-
-        if (cloudCN > localCN) {
-            LOG("[CloudStorage] SyncFromCloud app %u: cloud CN=%llu > local CN=%llu, using cloud (deferred until blobs promote)",
-                appId, cloudCN, localCN);
-            // CN persistence deferred to after blob promotion so a crash mid-sync
-            // doesn't leave localCN==cloudCN with stale blobs (next sync would skip reconcile).
-            hadNewer = true;
-            cloudHadNewerCN = true;
-        } else if (localCN > cloudCN) {
-            LOG("[CloudStorage] SyncFromCloud app %u: local CN=%llu > cloud CN=%llu, leaving provider unchanged until Steam uploads",
-                appId, localCN, cloudCN);
         } else {
-            LOG("[CloudStorage] SyncFromCloud app %u: CN in sync (local=%llu, cloud=%llu)",
-                appId, localCN, cloudCN);
+            RemoveCloudMetadataIfPresent(accountId, appId, kLegacyCNFilename);
         }
     }
 
-    // Snapshot unconditionally so rollbackNewerCloudState can always restore.
-    originalRootTokens = LocalMetadataStore::LoadRootTokens(accountId, appId);
-    originalFileTokens = LocalMetadataStore::LoadFileTokens(accountId, appId);
-    haveOriginalTokenMetadata = true;
+    if (cloudCN > localCN) {
+        LOG("[CloudStorage] SyncFromCloud app %u: cloud CN=%llu > local CN=%llu, using cloud (deferred until blobs promote)",
+            appId, cloudCN, localCN);
+        // CN persistence deferred to after blob promotion so a crash mid-sync
+        // doesn't leave localCN==cloudCN with stale blobs (next sync would skip reconcile).
+        hadNewer = true;
+        cloudHadNewerCN = true;
+    } else if (localCN > cloudCN) {
+        LOG("[CloudStorage] SyncFromCloud app %u: local CN=%llu > cloud CN=%llu, leaving provider unchanged until Steam uploads",
+            appId, localCN, cloudCN);
+    } else {
+        LOG("[CloudStorage] SyncFromCloud app %u: CN in sync (local=%llu, cloud=%llu)",
+            appId, localCN, cloudCN);
+    }
+    return true;
+}
 
-    bool cnPersisted = false; // set true after deferred SetChangeNumber succeeds
-    auto rollbackNewerCloudState = [&](const char* reason) {
-        if (cnPersisted) {
-            uint64_t currentCN = LocalStorage::GetChangeNumber(accountId, appId);
-            if (currentCN == cloudCN) {
-                LocalStorage::SetChangeNumber(accountId, appId, localCN);
+static bool SyncRootTokensFromCloud(uint32_t accountId, uint32_t appId, bool isSweep,
+                                    bool cloudHadNewerCN, bool& cloudRootTokensFound,
+                                    bool& hadNewer,
+                                    std::unordered_set<std::string>& mergedCloudRootTokens,
+                                    bool& haveMergedCloudRootTokens) {
+    // Skip park if cloudHadNewerCN: local CN advertises newer state with blobs pending; bailing would strand stale blobs under CN-in-sync.
+    if (!cloudHadNewerCN &&
+        !SweepShouldYield(isSweep, "SyncFromCloud (pre-root_token)")) return false;
+
+    std::vector<uint8_t> cloudData;
+    bool usedLegacyRootTokens = false;
+    if (DownloadCloudMetadataWithLegacyFallback(accountId, appId,
+            kRootTokenFilename, kLegacyRootTokenFilename,
+            cloudData, &usedLegacyRootTokens)) {
+        cloudRootTokensFound = true;
+        std::unordered_set<std::string> cloudTokens;
+        bool cloudHadCorruption = false;
+        std::istringstream iss(std::string(cloudData.begin(), cloudData.end()));
+        std::string line;
+        while (std::getline(iss, line)) {
+            while (!line.empty() && (line.back() == '\r' || line.back() == '\n'))
+                line.pop_back();
+            if (!line.empty()) cloudTokens.insert(line);
+        }
+
+        // CRLF-duplicate detection: raw line count > clean token count.
+        {
+            size_t rawCount = 0;
+            std::istringstream iss2(std::string(cloudData.begin(), cloudData.end()));
+            std::string rawLine;
+            while (std::getline(iss2, rawLine)) {
+                if (!rawLine.empty()) rawCount++;
+            }
+            if (rawCount > cloudTokens.size()) {
+                cloudHadCorruption = true;
+                LOG("[CloudStorage] SyncFromCloud app %u: cloud root_token had %zu raw entries but only %zu clean tokens -- pushing cleaned version",
+                    appId, rawCount, cloudTokens.size());
+            }
+        }
+
+        auto localTokens = LocalMetadataStore::LoadRootTokens(accountId, appId);
+        size_t beforeSize = localTokens.size();
+        localTokens.insert(cloudTokens.begin(), cloudTokens.end());
+
+        if (localTokens.size() > beforeSize) {
+            LOG("[CloudStorage] SyncFromCloud app %u: merged %zu new root tokens from cloud",
+                appId, localTokens.size() - beforeSize);
+            // Only record for rollback-predicate matching if disk persist succeeded.
+            if (LocalMetadataStore::SaveRootTokens(accountId, appId, localTokens)) {
+                mergedCloudRootTokens = localTokens;
+                haveMergedCloudRootTokens = true;
+                hadNewer = true;
             } else {
-                LOG("[CloudStorage] SyncFromCloud app %u: preserving local CN=%llu during rollback; expected cloud CN=%llu",
-                    appId, currentCN, cloudCN);
+                LOG("[CloudStorage] SyncFromCloud app %u: merged root-token persist failed -- skipping rollback predicate bookkeeping",
+                    appId);
             }
         }
-        // Vacuously true when nothing was merged; otherwise must be set
-        // explicitly by a successful Save below.
-        bool rootRolledBack = !haveMergedCloudRootTokens;
-        bool fileRolledBack = !haveMergedCloudFileTokens;
-        if (haveOriginalTokenMetadata) {
-            if (haveMergedCloudRootTokens) {
-                if (LocalMetadataStore::LoadRootTokens(accountId, appId) == mergedCloudRootTokens) {
-                    if (LocalMetadataStore::SaveRootTokens(accountId, appId, originalRootTokens)) {
-                        rootRolledBack = true;
-                    } else {
-                        LOG("[CloudStorage] SyncFromCloud app %u: rollback SaveRootTokens failed -- merged tokens remain on disk",
-                            appId);
-                    }
-                } else {
-                    LOG("[CloudStorage] SyncFromCloud app %u: rollback skipped for root tokens -- disk set no longer matches merged snapshot",
-                        appId);
-                }
+
+        // Push the cleaned *cloud* set, not the local-merged superset:
+        // This is a serialization repair only; must not leak local tokens.
+        if (cloudHadCorruption || usedLegacyRootTokens) {
+            std::string cleaned;
+            for (auto& t : cloudTokens) {
+                cleaned += t + "\n";
             }
-            if (haveMergedCloudFileTokens) {
-                if (LocalMetadataStore::LoadFileTokens(accountId, appId) == mergedCloudFileTokens) {
-                    if (LocalMetadataStore::SaveFileTokens(accountId, appId, originalFileTokens)) {
-                        fileRolledBack = true;
-                    } else {
-                        LOG("[CloudStorage] SyncFromCloud app %u: rollback SaveFileTokens failed -- merged tokens remain on disk",
-                            appId);
-                    }
-                } else {
-                    LOG("[CloudStorage] SyncFromCloud app %u: rollback skipped for file tokens -- disk set no longer matches merged snapshot",
-                        appId);
-                }
+            if (UploadCloudMetadataText(accountId, appId, kRootTokenFilename, cleaned)) {
+                RemoveCloudMetadataIfPresent(accountId, appId, kLegacyRootTokenFilename);
+                LOG("[CloudStorage] SyncFromCloud app %u: pushed cleaned root_token to cloud (%zu tokens)",
+                    appId, cloudTokens.size());
+            } else {
+                LOG("[CloudStorage] SyncFromCloud app %u: FAILED to push cleaned root_token to cloud",
+                    appId);
             }
+        } else {
+            RemoveCloudMetadataIfPresent(accountId, appId, kLegacyRootTokenFilename);
         }
-        cloudHadNewerCN = false;
-        hadNewer = false;
-        rolledBackNewerCloudState = rootRolledBack && fileRolledBack;
-        LOG("[CloudStorage] SyncFromCloud app %u: rolled back newer cloud state because %s (root=%d file=%d)",
-            appId, reason, (int)rootRolledBack, (int)fileRolledBack);
-    };
+    }
+    return true;
+}
 
-    // Sync root_token: merge cloud tokens into local set.
-    {
-        // Skip park if cloudHadNewerCN: local CN advertises newer state with blobs pending; bailing would strand stale blobs under CN-in-sync.
-        if (!cloudHadNewerCN &&
-            !SweepShouldYield(isSweep, "SyncFromCloud (pre-root_token)")) return false;
+static bool SyncFileTokensFromCloud(uint32_t accountId, uint32_t appId, bool isSweep,
+                                    bool cloudHadNewerCN, bool& cloudFileTokensFound,
+                                    std::unordered_set<std::string>& cloudFileTokenNames,
+                                    std::unordered_map<std::string, std::string>& mergedCloudFileTokens,
+                                    bool& haveMergedCloudFileTokens, bool& hadNewer) {
+    auto validRootTokens = LocalMetadataStore::LoadRootTokens(accountId, appId);
+    if (!cloudHadNewerCN &&
+        !SweepShouldYield(isSweep, "SyncFromCloud (pre-file_tokens)")) return false;
 
-        std::vector<uint8_t> cloudData;
-        bool usedLegacyRootTokens = false;
-        if (DownloadCloudMetadataWithLegacyFallback(accountId, appId,
-                kRootTokenFilename, kLegacyRootTokenFilename,
-                cloudData, &usedLegacyRootTokens)) {
-            cloudRootTokensFound = true;
-            std::unordered_set<std::string> cloudTokens;
-            bool cloudHadCorruption = false;
+    std::vector<uint8_t> cloudData;
+    bool usedLegacyFileTokens = false;
+    if (DownloadCloudMetadataWithLegacyFallback(accountId, appId,
+            kFileTokensFilename, kLegacyFileTokensFilename,
+            cloudData, &usedLegacyFileTokens)) {
+        cloudFileTokensFound = true;
+        std::unordered_map<std::string, std::string> cloudFileTokens;
+        if (!cloudData.empty()) {
+            // Parse cloud file_tokens
+            size_t rejectedCount = 0;
             std::istringstream iss(std::string(cloudData.begin(), cloudData.end()));
             std::string line;
             while (std::getline(iss, line)) {
                 while (!line.empty() && (line.back() == '\r' || line.back() == '\n'))
                     line.pop_back();
-                if (!line.empty()) cloudTokens.insert(line);
+                if (line.empty()) continue;
+                auto tab = line.find('\t');
+                if (tab == std::string::npos) continue;
+                std::string cleanName = line.substr(0, tab);
+                std::string token = line.substr(tab + 1);
+                if (cleanName.empty()) continue;
+                
+                // Validate: token must be in app's valid root token set
+                if (!validRootTokens.empty() && !token.empty() && !validRootTokens.count(token)) {
+                    LOG("[CloudStorage] SyncFromCloud app %u: rejecting cloud file token '%s' -> '%s' (not in valid root set)",
+                        appId, cleanName.c_str(), token.c_str());
+                    ++rejectedCount;
+                    continue;
+                }
+                cloudFileTokens[cleanName] = token;
+            }
+            
+            if (rejectedCount > 0) {
+                LOG("[CloudStorage] SyncFromCloud app %u: rejected %zu cloud file tokens with invalid root tokens",
+                    appId, rejectedCount);
             }
 
-            // CRLF-duplicate detection: raw line count > clean token count.
-            {
-                size_t rawCount = 0;
-                std::istringstream iss2(std::string(cloudData.begin(), cloudData.end()));
-                std::string rawLine;
-                while (std::getline(iss2, rawLine)) {
-                    if (!rawLine.empty()) rawCount++;
-                }
-                if (rawCount > cloudTokens.size()) {
-                    cloudHadCorruption = true;
-                    LOG("[CloudStorage] SyncFromCloud app %u: cloud root_token had %zu raw entries but only %zu clean tokens -- pushing cleaned version",
-                        appId, rawCount, cloudTokens.size());
+            // Merge: cloud entries fill in any gaps in local
+            auto localFileTokens = LocalMetadataStore::LoadFileTokens(accountId, appId);
+            size_t beforeSize = localFileTokens.size();
+            bool changed = false;
+            for (auto& [name, token] : cloudFileTokens) {
+                cloudFileTokenNames.insert(name);
+                auto localIt = localFileTokens.find(name);
+                if (localIt == localFileTokens.end() ||
+                    (cloudHadNewerCN && localIt->second != token)) {
+                    localFileTokens[name] = token;
+                    changed = true;
                 }
             }
-
-            auto localTokens = LocalMetadataStore::LoadRootTokens(accountId, appId);
-            size_t beforeSize = localTokens.size();
-            localTokens.insert(cloudTokens.begin(), cloudTokens.end());
-
-            if (localTokens.size() > beforeSize) {
-                LOG("[CloudStorage] SyncFromCloud app %u: merged %zu new root tokens from cloud",
-                    appId, localTokens.size() - beforeSize);
-                // Only record for rollback-predicate matching if disk persist succeeded.
-                if (LocalMetadataStore::SaveRootTokens(accountId, appId, localTokens)) {
-                    mergedCloudRootTokens = localTokens;
-                    haveMergedCloudRootTokens = true;
+            if (changed) {
+                LOG("[CloudStorage] SyncFromCloud app %u: merged/updated file-token mappings from cloud (local %zu -> %zu)",
+                    appId, beforeSize, localFileTokens.size());
+                if (LocalMetadataStore::SaveFileTokens(accountId, appId, localFileTokens)) {
+                    mergedCloudFileTokens = localFileTokens;
+                    haveMergedCloudFileTokens = true;
                     hadNewer = true;
                 } else {
-                    LOG("[CloudStorage] SyncFromCloud app %u: merged root-token persist failed -- skipping rollback predicate bookkeeping",
+                    LOG("[CloudStorage] SyncFromCloud app %u: merged file-token persist failed -- skipping rollback predicate bookkeeping",
                         appId);
                 }
-            }
-
-            // Push the cleaned *cloud* set, not the local-merged superset:
-            // This is a serialization repair only; must not leak local tokens.
-            if (cloudHadCorruption || usedLegacyRootTokens) {
-                std::string cleaned;
-                for (auto& t : cloudTokens) {
-                    cleaned += t + "\n";
-                }
-                if (UploadCloudMetadataText(accountId, appId, kRootTokenFilename, cleaned)) {
-                    RemoveCloudMetadataIfPresent(accountId, appId, kLegacyRootTokenFilename);
-                    LOG("[CloudStorage] SyncFromCloud app %u: pushed cleaned root_token to cloud (%zu tokens)",
-                        appId, cloudTokens.size());
-                } else {
-                    LOG("[CloudStorage] SyncFromCloud app %u: FAILED to push cleaned root_token to cloud",
-                        appId);
-                }
-            } else {
-                RemoveCloudMetadataIfPresent(accountId, appId, kLegacyRootTokenFilename);
             }
         }
-    }
-
-    // 2b. Sync file_tokens: merge cloud file-token mappings into local.
-    // Get valid root tokens for validation (merged set from step 2).
-    auto validRootTokens = LocalMetadataStore::LoadRootTokens(accountId, appId);
-    {
-        if (!cloudHadNewerCN &&
-            !SweepShouldYield(isSweep, "SyncFromCloud (pre-file_tokens)")) return false;
-
-        std::vector<uint8_t> cloudData;
-        bool usedLegacyFileTokens = false;
-        if (DownloadCloudMetadataWithLegacyFallback(accountId, appId,
-                kFileTokensFilename, kLegacyFileTokensFilename,
-                cloudData, &usedLegacyFileTokens)) {
-            cloudFileTokensFound = true;
-            std::unordered_map<std::string, std::string> cloudFileTokens;
-            if (!cloudData.empty()) {
-                // Parse cloud file_tokens
-                size_t rejectedCount = 0;
-                std::istringstream iss(std::string(cloudData.begin(), cloudData.end()));
-                std::string line;
-                while (std::getline(iss, line)) {
-                    while (!line.empty() && (line.back() == '\r' || line.back() == '\n'))
-                        line.pop_back();
-                    if (line.empty()) continue;
-                    auto tab = line.find('\t');
-                    if (tab == std::string::npos) continue;
-                    std::string cleanName = line.substr(0, tab);
-                    std::string token = line.substr(tab + 1);
-                    if (cleanName.empty()) continue;
-                    
-                    // Validate: token must be in app's valid root token set
-                    if (!validRootTokens.empty() && !token.empty() && !validRootTokens.count(token)) {
-                        LOG("[CloudStorage] SyncFromCloud app %u: rejecting cloud file token '%s' -> '%s' (not in valid root set)",
-                            appId, cleanName.c_str(), token.c_str());
-                        ++rejectedCount;
-                        continue;
-                    }
-                    cloudFileTokens[cleanName] = token;
-                }
-                
-                if (rejectedCount > 0) {
-                    LOG("[CloudStorage] SyncFromCloud app %u: rejected %zu cloud file tokens with invalid root tokens",
-                        appId, rejectedCount);
-                }
-
-                // Merge: cloud entries fill in any gaps in local
-                auto localFileTokens = LocalMetadataStore::LoadFileTokens(accountId, appId);
-                size_t beforeSize = localFileTokens.size();
-                bool changed = false;
-                for (auto& [name, token] : cloudFileTokens) {
-                    cloudFileTokenNames.insert(name);
-                    auto localIt = localFileTokens.find(name);
-                    if (localIt == localFileTokens.end() ||
-                        (cloudHadNewerCN && localIt->second != token)) {
-                        localFileTokens[name] = token;
-                        changed = true;
-                    }
-                }
-                if (changed) {
-                    LOG("[CloudStorage] SyncFromCloud app %u: merged/updated file-token mappings from cloud (local %zu -> %zu)",
-                        appId, beforeSize, localFileTokens.size());
-                    if (LocalMetadataStore::SaveFileTokens(accountId, appId, localFileTokens)) {
-                        mergedCloudFileTokens = localFileTokens;
-                        haveMergedCloudFileTokens = true;
-                        hadNewer = true;
-                    } else {
-                        LOG("[CloudStorage] SyncFromCloud app %u: merged file-token persist failed -- skipping rollback predicate bookkeeping",
-                            appId);
-                    }
-                }
+        if (usedLegacyFileTokens) {
+            std::string cleaned;
+            for (const auto& [cleanName, token] : cloudFileTokens) {
+                cleaned += cleanName + "\t" + token + "\n";
             }
-            if (usedLegacyFileTokens) {
-                std::string cleaned;
-                for (const auto& [cleanName, token] : cloudFileTokens) {
-                    cleaned += cleanName + "\t" + token + "\n";
-                }
-                if (UploadCloudMetadataText(accountId, appId, kFileTokensFilename, cleaned)) {
-                    RemoveCloudMetadataIfPresent(accountId, appId, kLegacyFileTokensFilename);
-                } else {
-                    LOG("[CloudStorage] SyncFromCloud app %u: FAILED to migrate legacy file_tokens to cloud",
-                        appId);
-                }
-            } else {
+            if (UploadCloudMetadataText(accountId, appId, kFileTokensFilename, cleaned)) {
                 RemoveCloudMetadataIfPresent(accountId, appId, kLegacyFileTokensFilename);
+            } else {
+                LOG("[CloudStorage] SyncFromCloud app %u: FAILED to migrate legacy file_tokens to cloud",
+                    appId);
             }
-        }
-    }
-
-    // Download-only sync (uploads come from Steam's batch flow). Bounded by
-    // BLOB_SYNC_TIMEOUT_SEC.
-    constexpr int BLOB_SYNC_TIMEOUT_SEC = 120;
-    std::string blobPrefix = std::to_string(accountId) + "/" +
-                             std::to_string(appId) + "/blobs/";
-    std::vector<ICloudProvider::FileInfo> cloudBlobs;
-    // Distinguishes a verified-complete listing from a truncated one;
-    // prune/recovery refuse to run on incomplete listings.
-    bool cloudListComplete = false;
-    // Suppressed under cloudHadNewerCN so promote/rollback runs to completion.
-    if (!cloudHadNewerCN &&
-        !SweepShouldYield(isSweep, "SyncFromCloud (pre-list)")) return false;
-    bool cloudListSucceeded = g_provider->ListChecked(blobPrefix, cloudBlobs, &cloudListComplete);
-    if (!cloudListSucceeded) {
-        if (cloudHadNewerCN) {
-            rollbackNewerCloudState("blob listing failed");
-        }
-        LOG("[CloudStorage] SyncFromCloud app %u: provider blob listing failed; skipping blob download/prune/recovery",
-            appId);
-        cloudBlobs.clear();
-        cloudListComplete = false;
-    } else if (!cloudListComplete) {
-        LOG("[CloudStorage] SyncFromCloud app %u: provider blob listing returned partial results "
-            "(e.g. recursion cap); downloads proceed but prune/gap-repair are skipped",
-            appId);
-    }
-
-    if (cloudListSucceeded && cloudListComplete) {
-        std::vector<ICloudProvider::FileInfo> appEntries;
-        bool appEntriesComplete = false;
-        std::string appPrefix = std::to_string(accountId) + "/" + std::to_string(appId) + "/";
-        if (!g_provider->ListChecked(appPrefix, appEntries, &appEntriesComplete)) {
-            LOG("[CloudStorage] SyncFromCloud app %u: provider app-root listing failed; skipping metadata cleanup",
-                appId);
-        } else if (!appEntriesComplete) {
-            LOG("[CloudStorage] SyncFromCloud app %u: provider app-root listing incomplete; skipping metadata cleanup",
-                appId);
         } else {
-            for (const auto& entry : appEntries) {
-                auto expectedPrefix = appPrefix + "blobs/";
-                if (entry.path.rfind(expectedPrefix, 0) == 0) continue;
+            RemoveCloudMetadataIfPresent(accountId, appId, kLegacyFileTokensFilename);
+        }
+    }
+    return true;
+}
 
-                uint32_t parsedAccountId = 0;
-                uint32_t parsedAppId = 0;
-                std::string metadataName;
-                size_t p1 = entry.path.find('/');
-                size_t p2 = (p1 == std::string::npos) ? std::string::npos : entry.path.find('/', p1 + 1);
-                size_t p3 = (p2 == std::string::npos) ? std::string::npos : entry.path.find('/', p2 + 1);
-                if (p1 == std::string::npos || p2 == std::string::npos || p3 != std::string::npos) continue;
-                if (!ParseU32(entry.path.substr(0, p1), parsedAccountId)) continue;
-                if (!ParseU32(entry.path.substr(p1 + 1, p2 - p1 - 1), parsedAppId)) continue;
-                metadataName = entry.path.substr(p2 + 1);
-                if (parsedAccountId != accountId || parsedAppId != appId || metadataName.empty()) continue;
+static void CleanupAppRootMetadata(uint32_t accountId, uint32_t appId) {
+    std::vector<ICloudProvider::FileInfo> appEntries;
+    bool appEntriesComplete = false;
+    std::string appPrefix = std::to_string(accountId) + "/" + std::to_string(appId) + "/";
+    if (!g_provider->ListChecked(appPrefix, appEntries, &appEntriesComplete)) {
+        LOG("[CloudStorage] SyncFromCloud app %u: provider app-root listing failed; skipping metadata cleanup",
+            appId);
+    } else if (!appEntriesComplete) {
+        LOG("[CloudStorage] SyncFromCloud app %u: provider app-root listing incomplete; skipping metadata cleanup",
+            appId);
+    } else {
+        for (const auto& entry : appEntries) {
+            auto expectedPrefix = appPrefix + "blobs/";
+            if (entry.path.rfind(expectedPrefix, 0) == 0) continue;
 
-                if (metadataName == kDeletedFilename || metadataName == kLegacyDeletedFilename) {
-                    EnqueueCloudDelete(entry.path);
-                    continue;
-                }
+            uint32_t parsedAccountId = 0;
+            uint32_t parsedAppId = 0;
+            std::string metadataName;
+            size_t p1 = entry.path.find('/');
+            size_t p2 = (p1 == std::string::npos) ? std::string::npos : entry.path.find('/', p1 + 1);
+            size_t p3 = (p2 == std::string::npos) ? std::string::npos : entry.path.find('/', p2 + 1);
+            if (p1 == std::string::npos || p2 == std::string::npos || p3 != std::string::npos) continue;
+            if (!ParseU32(entry.path.substr(0, p1), parsedAccountId)) continue;
+            if (!ParseU32(entry.path.substr(p1 + 1, p2 - p1 - 1), parsedAppId)) continue;
+            metadataName = entry.path.substr(p2 + 1);
+            if (parsedAccountId != accountId || parsedAppId != appId || metadataName.empty()) continue;
 
-                const char* legacyName = nullptr;
-                if (metadataName == kCNFilename) legacyName = kLegacyCNFilename;
-                else if (metadataName == kManifestFilename) legacyName = kLegacyManifestFilename;
-                else if (metadataName == kRootTokenFilename) legacyName = kLegacyRootTokenFilename;
-                else if (metadataName == kFileTokensFilename) legacyName = kLegacyFileTokensFilename;
+            if (metadataName == kDeletedFilename || metadataName == kLegacyDeletedFilename) {
+                EnqueueCloudDelete(entry.path);
+                continue;
+            }
 
-                if (legacyName) {
-                    RemoveCloudMetadataIfPresent(accountId, appId, legacyName);
-                    continue;
-                }
+            const char* legacyName = nullptr;
+            if (metadataName == kCNFilename) legacyName = kLegacyCNFilename;
+            else if (metadataName == kManifestFilename) legacyName = kLegacyManifestFilename;
+            else if (metadataName == kRootTokenFilename) legacyName = kLegacyRootTokenFilename;
+            else if (metadataName == kFileTokensFilename) legacyName = kLegacyFileTokensFilename;
+
+            if (legacyName) {
+                RemoveCloudMetadataIfPresent(accountId, appId, legacyName);
+                continue;
             }
         }
     }
+}
 
+static void PrepareBlobSyncSets(uint32_t accountId, uint32_t appId,
+                                const std::vector<ICloudProvider::FileInfo>& cloudBlobs,
+                                bool cloudListSucceeded, bool cloudListComplete,
+                                std::unordered_set<std::string>& cloudBlobNames,
+                                bool& cloudListingHasBlobs, Manifest& syncManifest) {
     // Build name sets from cloud listing and manifest.
     std::unordered_set<std::string> cloudBlobSHAs;  // SHA hex strings on cloud
-    std::unordered_set<std::string> cloudBlobNames;  // filenames covered by manifest
-    bool cloudListingHasBlobs = false;  // true if cloud has ANY blob (CAS or legacy)
+    // filenames covered by manifest
+    // true if cloud has ANY blob (CAS or legacy)
     for (auto& fi : cloudBlobs) {
         auto blobsPos = fi.path.find("/blobs/");
         if (blobsPos == std::string::npos) continue;
@@ -2544,7 +2444,7 @@ static bool SyncFromCloudInner(uint32_t accountId, uint32_t appId, bool isSweep)
         }
     }
     // The manifest-referenced filenames are considered present in cloud.
-    Manifest syncManifest = LoadLocalManifest(accountId, appId);
+    syncManifest = LoadLocalManifest(accountId, appId);
     for (const auto& [fn, entry] : syncManifest) {
         if (entry.sha.empty()) continue;
         if (CloudIntercept::IsReservedBlobFilename(fn)) continue;
@@ -2586,279 +2486,272 @@ static bool SyncFromCloudInner(uint32_t accountId, uint32_t appId, bool isSweep)
             CloudWorkQueue::EnqueueWork(std::move(wi));
         }
     }
+}
 
-    // Download: manifest-driven (CAS) or listing-driven (legacy).
-    {
-        struct StagedBlob {
-            std::string filename;
-            std::vector<uint8_t> data;
-        };
-        std::vector<StagedBlob> stagedNewerBlobs;
-        int downloaded = 0, skipped = 0, failed = 0;
-        bool timedOut = false;
+struct BlobDownloadResult {
+    int downloaded = 0, skipped = 0, failed = 0;
+    bool timedOut = false;
+};
+static BlobDownloadResult DownloadAndPromoteBlobs(
+        uint32_t accountId, uint32_t appId, bool isSweep, bool cloudHadNewerCN,
+        uint64_t cloudCN, bool& cnPersisted,
+        const std::vector<ICloudProvider::FileInfo>& cloudBlobs, const Manifest& syncManifest) {
+    constexpr int BLOB_SYNC_TIMEOUT_SEC = 120;
+    struct StagedBlob {
+        std::string filename;
+        std::vector<uint8_t> data;
+    };
+    std::vector<StagedBlob> stagedNewerBlobs;
+    int downloaded = 0, skipped = 0, failed = 0;
+    bool timedOut = false;
 
-        // Work list: manifest entries (CAS) or cloud listing (legacy).
-        struct DownloadItem {
-            std::string filename;
-            std::string cloudPath;
-        };
-        std::vector<DownloadItem> downloadItems;
-        if (!syncManifest.empty()) {
-            // CAS: download by canonical filename/{sha}; RetrieveBlob handles legacy fallback.
-            for (const auto& [filename, entry] : syncManifest) {
-                if (entry.sha.empty()) continue;
-                if (CloudIntercept::IsReservedBlobFilename(filename)) continue;
-                std::string shaHex = ShaToHex(entry.sha);
-                downloadItems.push_back({
-                    filename,
-                    CloudBlobPathByNameAndSHA(accountId, appId, filename, shaHex)
-                });
-            }
-        } else {
-            // Legacy: listing-driven, filename-addressed blobs. CAS blobs
-            // (filename/sha) resolve by stripping the SHA leaf; when several
-            // versions exist, keep the newest by modifiedTime.
-            std::unordered_map<std::string, DownloadItem> bestByName;
-            std::unordered_map<std::string, uint64_t> bestMtime;
-            for (auto& fi : cloudBlobs) {
-                auto blobsPos = fi.path.find("/blobs/");
-                if (blobsPos == std::string::npos) continue;
-                std::string leaf = fi.path.substr(blobsPos + 7);
-                // Skip SHA-only CAS blobs (no manifest to resolve them).
-                if (leaf.size() == 40 &&
-                    leaf.find_first_not_of("0123456789abcdef") == std::string::npos) {
-                    continue;
-                }
-                std::string filename =
-                    StripCasShaLeafName(CanonicalizeInternalMetadataName(leaf));
-                if (CloudIntercept::IsReservedBlobFilename(filename)) continue;
-                auto mit = bestMtime.find(filename);
-                if (mit != bestMtime.end() && fi.modifiedTime <= mit->second) continue;
-                bestByName[filename] = { filename, fi.path };
-                bestMtime[filename] = fi.modifiedTime;
-            }
-            for (auto& [name, item] : bestByName) downloadItems.push_back(std::move(item));
+    // Work list: manifest entries (CAS) or cloud listing (legacy).
+    struct DownloadItem {
+        std::string filename;
+        std::string cloudPath;
+    };
+    std::vector<DownloadItem> downloadItems;
+    if (!syncManifest.empty()) {
+        // CAS: download by canonical filename/{sha}; RetrieveBlob handles legacy fallback.
+        for (const auto& [filename, entry] : syncManifest) {
+            if (entry.sha.empty()) continue;
+            if (CloudIntercept::IsReservedBlobFilename(filename)) continue;
+            std::string shaHex = ShaToHex(entry.sha);
+            downloadItems.push_back({
+                filename,
+                CloudBlobPathByNameAndSHA(accountId, appId, filename, shaHex)
+            });
         }
-
-        // Parallel download: 8 workers (mirrors RestoreBlobs bootstrap concurrency).
-        // Download + local-write are both thread-safe (per-request HTTP handles;
-        // WriteFileNoIncrement holds its own mutex).
-        static constexpr size_t kMaxDownloadWorkers = 8;
-
-        auto blobStart = std::chrono::steady_clock::now();
-        std::atomic<size_t> nextIdx{0};
-        std::atomic<int> aDownloaded{0}, aSkipped{0}, aFailed{0};
-        std::atomic<bool> aStopped{false};  // timeout or sweep-yield
-        std::mutex stagedMtx;
-
-        // Per-item download logic (runs on worker threads).
-        auto downloadOne = [&](const DownloadItem& item) {
-            std::string localBlobFile = LocalBlobPath(accountId, appId, item.filename);
-            std::error_code existsEc;
-            bool localExists = std::filesystem::exists(FileUtil::Utf8ToPath(localBlobFile), existsEc);
-            if (existsEc) localExists = false;
-            if (localExists && !cloudHadNewerCN) {
-                aSkipped.fetch_add(1, std::memory_order_relaxed);
-                return;
+    } else {
+        // Legacy: listing-driven, filename-addressed blobs. CAS blobs
+        // (filename/sha) resolve by stripping the SHA leaf; when several
+        // versions exist, keep the newest by modifiedTime.
+        std::unordered_map<std::string, DownloadItem> bestByName;
+        std::unordered_map<std::string, uint64_t> bestMtime;
+        for (auto& fi : cloudBlobs) {
+            auto blobsPos = fi.path.find("/blobs/");
+            if (blobsPos == std::string::npos) continue;
+            std::string leaf = fi.path.substr(blobsPos + 7);
+            // Skip SHA-only CAS blobs (no manifest to resolve them).
+            if (leaf.size() == 40 &&
+                leaf.find_first_not_of("0123456789abcdef") == std::string::npos) {
+                continue;
             }
-
-            LOG("[CloudStorage] SyncFromCloud app %u: downloading blob %s...", appId, item.filename.c_str());
-            std::vector<uint8_t> data;
-            bool ok = g_provider->Download(item.cloudPath, data);
-
-            // Fallback cascade (CAS manifest only).
-            if (!ok && !syncManifest.empty()) {
-                auto mit = syncManifest.find(item.filename);
-                std::string fallbackPath;
-                if (mit != syncManifest.end() && !mit->second.sha.empty())
-                    fallbackPath = CloudBlobPathBySHA(accountId, appId, ShaToHex(mit->second.sha));
-                if (!fallbackPath.empty() && g_provider->Download(fallbackPath, data)) {
-                    ok = true;
-                    LOG("[CloudStorage] SyncFromCloud app %u: blob %s downloaded from legacy CAS path (%zu bytes)",
-                        appId, item.filename.c_str(), data.size());
-                } else {
-                    std::string legacyPath = CloudBlobPath(accountId, appId, item.filename);
-                    if (g_provider->Download(legacyPath, data)) {
-                        ok = true;
-                        LOG("[CloudStorage] SyncFromCloud app %u: blob %s downloaded from legacy filename path (%zu bytes)",
-                            appId, item.filename.c_str(), data.size());
-                    }
-                }
-            }
-
-            if (!ok) {
-                aFailed.fetch_add(1, std::memory_order_relaxed);
-                LOG("[CloudStorage] SyncFromCloud app %u: FAILED to download blob %s",
-                    appId, item.filename.c_str());
-                return;
-            }
-
-            if (cloudHadNewerCN) {
-                std::lock_guard<std::mutex> lk(stagedMtx);
-                stagedNewerBlobs.push_back({ item.filename, std::move(data) });
-                aDownloaded.fetch_add(1, std::memory_order_relaxed);
-            } else {
-                const uint8_t* writeData = data.empty() ? nullptr : data.data();
-                if (LocalStorage::WriteFileNoIncrement(accountId, appId, item.filename,
-                                                       writeData, data.size())) {
-                    aDownloaded.fetch_add(1, std::memory_order_relaxed);
-                    LOG("[CloudStorage] SyncFromCloud app %u: blob %s downloaded (%zu bytes)",
-                        appId, item.filename.c_str(), data.size());
-                } else {
-                    aFailed.fetch_add(1, std::memory_order_relaxed);
-                    LOG("[CloudStorage] SyncFromCloud app %u: failed to write blob %s",
-                        appId, item.filename.c_str());
-                }
-            }
-        };
-
-        // Worker: claim items by index until exhausted, stopped, or failed.
-        auto worker = [&]() {
-            for (;;) {
-                if (aStopped.load(std::memory_order_relaxed)) return;
-                size_t i = nextIdx.fetch_add(1, std::memory_order_relaxed);
-                if (i >= downloadItems.size()) return;
-                try {
-                    downloadOne(downloadItems[i]);
-                } catch (const std::exception& e) {
-                    aFailed.fetch_add(1, std::memory_order_relaxed);
-                    LOG("[CloudStorage] SyncFromCloud app %u: download worker threw on %s: %s",
-                        appId, downloadItems[i].filename.c_str(), e.what());
-                } catch (...) {
-                    aFailed.fetch_add(1, std::memory_order_relaxed);
-                    LOG("[CloudStorage] SyncFromCloud app %u: download worker threw (unknown) on %s",
-                        appId, downloadItems[i].filename.c_str());
-                }
-            }
-        };
-
-        size_t workerCount = (std::min)(kMaxDownloadWorkers, downloadItems.size());
-        if (workerCount < 1) workerCount = 1;
-
-        if (downloadItems.size() <= 1) {
-            // Single item or empty: run inline, no thread overhead.
-            if (!downloadItems.empty()) downloadOne(downloadItems[0]);
-        } else {
-            // Spawn workers; monitor timeout/sweep-yield on main thread.
-            std::vector<std::thread> pool;
-            pool.reserve(workerCount);
-            for (size_t t = 0; t < workerCount; ++t) pool.emplace_back(worker);
-
-            // Poll for timeout/sweep-yield while workers run.
-            while (nextIdx.load(std::memory_order_relaxed) < downloadItems.size() &&
-                   !aStopped.load(std::memory_order_relaxed)) {
-                auto elapsed = std::chrono::duration_cast<std::chrono::seconds>(
-                    std::chrono::steady_clock::now() - blobStart).count();
-                if (elapsed >= BLOB_SYNC_TIMEOUT_SEC) {
-                    int done = aDownloaded.load() + aSkipped.load();
-                    int remaining = (int)downloadItems.size() - done;
-                    LOG("[CloudStorage] SyncFromCloud app %u: blob download TIMEOUT after %llds, "
-                        "%d downloaded, %d skipped, ~%d remaining",
-                        appId, (long long)elapsed, aDownloaded.load(), aSkipped.load(), remaining);
-                    aStopped.store(true, std::memory_order_relaxed);
-                    break;
-                }
-                if (isSweep && g_foregroundSyncCount.load(std::memory_order_seq_cst) > 0) {
-                    int done = aDownloaded.load() + aSkipped.load();
-                    int remaining = (int)downloadItems.size() - done;
-                    LOG("[CloudStorage] SyncFromCloud app %u: sweep yielding blob loop to foreground sync (downloaded=%d skipped=%d remaining=%d)",
-                        appId, aDownloaded.load(), aSkipped.load(), remaining);
-                    aStopped.store(true, std::memory_order_relaxed);
-                    break;
-                }
-                std::this_thread::sleep_for(std::chrono::milliseconds(50));
-            }
-
-            for (auto& th : pool) th.join();
+            std::string filename =
+                StripCasShaLeafName(CanonicalizeInternalMetadataName(leaf));
+            if (CloudIntercept::IsReservedBlobFilename(filename)) continue;
+            auto mit = bestMtime.find(filename);
+            if (mit != bestMtime.end() && fi.modifiedTime <= mit->second) continue;
+            bestByName[filename] = { filename, fi.path };
+            bestMtime[filename] = fi.modifiedTime;
         }
-
-        downloaded = aDownloaded.load();
-        skipped = aSkipped.load();
-        failed = aFailed.load();
-        timedOut = aStopped.load();
-
-        if (cloudHadNewerCN && failed == 0 && !timedOut) {
-            struct PromotedBlob {
-                std::string filename;
-                std::string backupPath;
-                std::vector<uint8_t> promotedData;
-                bool hadOriginal = false;
-            };
-            std::vector<PromotedBlob> promoted;
-            for (auto& staged : stagedNewerBlobs) {
-                std::string localBlobFile = LocalBlobPath(accountId, appId, staged.filename);
-                // A transient stat error must fail the batch, not be treated
-                // as "no local file" (which would skip the conflict-copy backup).
-                std::error_code promoteEc;
-                bool localExists = std::filesystem::exists(FileUtil::Utf8ToPath(localBlobFile), promoteEc);
-                if (promoteEc) {
-                    LOG("[CloudStorage] SyncFromCloud app %u: stat failed for %s during "
-                        "promotion (%s); failing batch to preserve local state",
-                        appId, staged.filename.c_str(), promoteEc.message().c_str());
-                    failed++;
-                    break;
-                }
-                std::string backupPath;
-                if (localExists) {
-                    backupPath = CreateLocalConflictCopy(g_localRoot, accountId, appId, staged.filename, localBlobFile);
-                    if (backupPath.empty()) {
-                        failed++;
-                        break;
-                    }
-                }
-
-                // Promotion, StoreBlob, and rollback share LocalStorage::g_mutex (rename vs compare-and-restore mutually exclusive).
-                const uint8_t* writeData = staged.data.empty() ? nullptr : staged.data.data();
-                if (!LocalStorage::WriteFileNoIncrement(accountId, appId, staged.filename,
-                                                       writeData, staged.data.size())) {
-                    failed++;
-                    LOG("[CloudStorage] SyncFromCloud app %u: failed to promote staged blob %s",
-                        appId, staged.filename.c_str());
-                    break;
-                }
-                promoted.push_back({ staged.filename, backupPath, staged.data, localExists });
-                LOG("[CloudStorage] SyncFromCloud app %u: blob %s downloaded (%zu bytes)",
-                    appId, staged.filename.c_str(), staged.data.size());
-            }
-            if (failed > 0) {
-                for (auto it = promoted.rbegin(); it != promoted.rend(); ++it) {
-                    LocalStorage::RestoreFileIfUnchanged(accountId, appId,
-                                                        it->filename,
-                                                        it->promotedData,
-                                                        it->backupPath,
-                                                        it->hadOriginal);
-                }
-            } else if (!timedOut) {
-                // Blobs are on disk; persist CN now so a crash mid-sync can't leave
-                // localCN==cloudCN with stale blobs (next sync would skip reconcile).
-                LocalStorage::SetChangeNumber(accountId, appId, cloudCN);
-                cnPersisted = true;
-                SaveManifestSnapshot(accountId, appId, cloudCN);
-            }
-        }
-
-        if (cloudHadNewerCN && (failed > 0 || timedOut)) {
-            rollbackNewerCloudState("blob sync was incomplete");
-        }
-        if (downloaded > 0 && !rolledBackNewerCloudState) {
-            LOG("[CloudStorage] SyncFromCloud app %u: downloaded %d blobs from cloud (skipped %d cached)",
-                appId, downloaded, skipped);
-            hadNewer = true;
-        }
-        // Prune requires a verified-complete listing; a partial listing
-        // would silently delete blobs that exist above the recursion cap.
-        if (cloudHadNewerCN && cloudListSucceeded && cloudListComplete && !cloudBlobNames.empty()) {
-            RemoveLocalBlobsNotInCloud(accountId, appId, cloudBlobNames, g_localRoot);
-        } else if (cloudHadNewerCN && cloudListSucceeded && cloudListComplete && cloudBlobNames.empty()) {
-            LOG("[CloudStorage] SyncFromCloud app %u: empty blob listing is not explicit enough to prune local blobs",
-                appId);
-        } else if (cloudHadNewerCN && cloudListSucceeded && !cloudListComplete) {
-            LOG("[CloudStorage] SyncFromCloud app %u: skipping local-blob prune because provider listing was incomplete",
-                appId);
-        }
+        for (auto& [name, item] : bestByName) downloadItems.push_back(std::move(item));
     }
 
-    // Gap-repair from local cache; verified-complete listing only (an incomplete sub-tree looks identical to empty).
+    // Parallel download: 8 workers (mirrors RestoreBlobs bootstrap concurrency).
+    // Download + local-write are both thread-safe (per-request HTTP handles;
+    // WriteFileNoIncrement holds its own mutex).
+    static constexpr size_t kMaxDownloadWorkers = 8;
+
+    auto blobStart = std::chrono::steady_clock::now();
+    std::atomic<size_t> nextIdx{0};
+    std::atomic<int> aDownloaded{0}, aSkipped{0}, aFailed{0};
+    std::atomic<bool> aStopped{false};  // timeout or sweep-yield
+    std::mutex stagedMtx;
+
+    // Per-item download logic (runs on worker threads).
+    auto downloadOne = [&](const DownloadItem& item) {
+        std::string localBlobFile = LocalBlobPath(accountId, appId, item.filename);
+        std::error_code existsEc;
+        bool localExists = std::filesystem::exists(FileUtil::Utf8ToPath(localBlobFile), existsEc);
+        if (existsEc) localExists = false;
+        if (localExists && !cloudHadNewerCN) {
+            aSkipped.fetch_add(1, std::memory_order_relaxed);
+            return;
+        }
+
+        LOG("[CloudStorage] SyncFromCloud app %u: downloading blob %s...", appId, item.filename.c_str());
+        std::vector<uint8_t> data;
+        bool ok = g_provider->Download(item.cloudPath, data);
+
+        // Fallback cascade (CAS manifest only).
+        if (!ok && !syncManifest.empty()) {
+            auto mit = syncManifest.find(item.filename);
+            std::string fallbackPath;
+            if (mit != syncManifest.end() && !mit->second.sha.empty())
+                fallbackPath = CloudBlobPathBySHA(accountId, appId, ShaToHex(mit->second.sha));
+            if (!fallbackPath.empty() && g_provider->Download(fallbackPath, data)) {
+                ok = true;
+                LOG("[CloudStorage] SyncFromCloud app %u: blob %s downloaded from legacy CAS path (%zu bytes)",
+                    appId, item.filename.c_str(), data.size());
+            } else {
+                std::string legacyPath = CloudBlobPath(accountId, appId, item.filename);
+                if (g_provider->Download(legacyPath, data)) {
+                    ok = true;
+                    LOG("[CloudStorage] SyncFromCloud app %u: blob %s downloaded from legacy filename path (%zu bytes)",
+                        appId, item.filename.c_str(), data.size());
+                }
+            }
+        }
+
+        if (!ok) {
+            aFailed.fetch_add(1, std::memory_order_relaxed);
+            LOG("[CloudStorage] SyncFromCloud app %u: FAILED to download blob %s",
+                appId, item.filename.c_str());
+            return;
+        }
+
+        if (cloudHadNewerCN) {
+            std::lock_guard<std::mutex> lk(stagedMtx);
+            stagedNewerBlobs.push_back({ item.filename, std::move(data) });
+            aDownloaded.fetch_add(1, std::memory_order_relaxed);
+        } else {
+            const uint8_t* writeData = data.empty() ? nullptr : data.data();
+            if (LocalStorage::WriteFileNoIncrement(accountId, appId, item.filename,
+                                                   writeData, data.size())) {
+                aDownloaded.fetch_add(1, std::memory_order_relaxed);
+                LOG("[CloudStorage] SyncFromCloud app %u: blob %s downloaded (%zu bytes)",
+                    appId, item.filename.c_str(), data.size());
+            } else {
+                aFailed.fetch_add(1, std::memory_order_relaxed);
+                LOG("[CloudStorage] SyncFromCloud app %u: failed to write blob %s",
+                    appId, item.filename.c_str());
+            }
+        }
+    };
+
+    // Worker: claim items by index until exhausted, stopped, or failed.
+    auto worker = [&]() {
+        for (;;) {
+            if (aStopped.load(std::memory_order_relaxed)) return;
+            size_t i = nextIdx.fetch_add(1, std::memory_order_relaxed);
+            if (i >= downloadItems.size()) return;
+            try {
+                downloadOne(downloadItems[i]);
+            } catch (const std::exception& e) {
+                aFailed.fetch_add(1, std::memory_order_relaxed);
+                LOG("[CloudStorage] SyncFromCloud app %u: download worker threw on %s: %s",
+                    appId, downloadItems[i].filename.c_str(), e.what());
+            } catch (...) {
+                aFailed.fetch_add(1, std::memory_order_relaxed);
+                LOG("[CloudStorage] SyncFromCloud app %u: download worker threw (unknown) on %s",
+                    appId, downloadItems[i].filename.c_str());
+            }
+        }
+    };
+
+    size_t workerCount = (std::min)(kMaxDownloadWorkers, downloadItems.size());
+    if (workerCount < 1) workerCount = 1;
+
+    if (downloadItems.size() <= 1) {
+        // Single item or empty: run inline, no thread overhead.
+        if (!downloadItems.empty()) downloadOne(downloadItems[0]);
+    } else {
+        // Spawn workers; monitor timeout/sweep-yield on main thread.
+        std::vector<std::thread> pool;
+        pool.reserve(workerCount);
+        for (size_t t = 0; t < workerCount; ++t) pool.emplace_back(worker);
+
+        // Poll for timeout/sweep-yield while workers run.
+        while (nextIdx.load(std::memory_order_relaxed) < downloadItems.size() &&
+               !aStopped.load(std::memory_order_relaxed)) {
+            auto elapsed = std::chrono::duration_cast<std::chrono::seconds>(
+                std::chrono::steady_clock::now() - blobStart).count();
+            if (elapsed >= BLOB_SYNC_TIMEOUT_SEC) {
+                int done = aDownloaded.load() + aSkipped.load();
+                int remaining = (int)downloadItems.size() - done;
+                LOG("[CloudStorage] SyncFromCloud app %u: blob download TIMEOUT after %llds, "
+                    "%d downloaded, %d skipped, ~%d remaining",
+                    appId, (long long)elapsed, aDownloaded.load(), aSkipped.load(), remaining);
+                aStopped.store(true, std::memory_order_relaxed);
+                break;
+            }
+            if (isSweep && g_foregroundSyncCount.load(std::memory_order_seq_cst) > 0) {
+                int done = aDownloaded.load() + aSkipped.load();
+                int remaining = (int)downloadItems.size() - done;
+                LOG("[CloudStorage] SyncFromCloud app %u: sweep yielding blob loop to foreground sync (downloaded=%d skipped=%d remaining=%d)",
+                    appId, aDownloaded.load(), aSkipped.load(), remaining);
+                aStopped.store(true, std::memory_order_relaxed);
+                break;
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(50));
+        }
+
+        for (auto& th : pool) th.join();
+    }
+
+    downloaded = aDownloaded.load();
+    skipped = aSkipped.load();
+    failed = aFailed.load();
+    timedOut = aStopped.load();
+
+    if (cloudHadNewerCN && failed == 0 && !timedOut) {
+        struct PromotedBlob {
+            std::string filename;
+            std::string backupPath;
+            std::vector<uint8_t> promotedData;
+            bool hadOriginal = false;
+        };
+        std::vector<PromotedBlob> promoted;
+        for (auto& staged : stagedNewerBlobs) {
+            std::string localBlobFile = LocalBlobPath(accountId, appId, staged.filename);
+            // A transient stat error must fail the batch, not be treated
+            // as "no local file" (which would skip the conflict-copy backup).
+            std::error_code promoteEc;
+            bool localExists = std::filesystem::exists(FileUtil::Utf8ToPath(localBlobFile), promoteEc);
+            if (promoteEc) {
+                LOG("[CloudStorage] SyncFromCloud app %u: stat failed for %s during "
+                    "promotion (%s); failing batch to preserve local state",
+                    appId, staged.filename.c_str(), promoteEc.message().c_str());
+                failed++;
+                break;
+            }
+            std::string backupPath;
+            if (localExists) {
+                backupPath = CreateLocalConflictCopy(g_localRoot, accountId, appId, staged.filename, localBlobFile);
+                if (backupPath.empty()) {
+                    failed++;
+                    break;
+                }
+            }
+
+            // Promotion, StoreBlob, and rollback share LocalStorage::g_mutex (rename vs compare-and-restore mutually exclusive).
+            const uint8_t* writeData = staged.data.empty() ? nullptr : staged.data.data();
+            if (!LocalStorage::WriteFileNoIncrement(accountId, appId, staged.filename,
+                                                   writeData, staged.data.size())) {
+                failed++;
+                LOG("[CloudStorage] SyncFromCloud app %u: failed to promote staged blob %s",
+                    appId, staged.filename.c_str());
+                break;
+            }
+            promoted.push_back({ staged.filename, backupPath, staged.data, localExists });
+            LOG("[CloudStorage] SyncFromCloud app %u: blob %s downloaded (%zu bytes)",
+                appId, staged.filename.c_str(), staged.data.size());
+        }
+        if (failed > 0) {
+            for (auto it = promoted.rbegin(); it != promoted.rend(); ++it) {
+                LocalStorage::RestoreFileIfUnchanged(accountId, appId,
+                                                    it->filename,
+                                                    it->promotedData,
+                                                    it->backupPath,
+                                                    it->hadOriginal);
+            }
+        } else if (!timedOut) {
+            // Blobs are on disk; persist CN now so a crash mid-sync can't leave
+            // localCN==cloudCN with stale blobs (next sync would skip reconcile).
+            LocalStorage::SetChangeNumber(accountId, appId, cloudCN);
+            cnPersisted = true;
+            SaveManifestSnapshot(accountId, appId, cloudCN);
+        }
+    }
+    return {downloaded, skipped, failed, timedOut};
+}
+
+static void GapRepairProviderFromLocalCache(
+        uint32_t accountId, uint32_t appId, const std::string& storagePath, uint64_t localCN,
+        bool cloudListSucceeded, bool cloudListComplete, bool cloudCNFound,
+        bool cloudRootTokensFound, bool cloudFileTokensFound, bool cloudListingHasBlobs,
+        const std::unordered_set<std::string>& cloudBlobNames) {
     bool providerLooksUninitialized = cloudListSucceeded && cloudListComplete &&
                                       !cloudCNFound && !cloudRootTokensFound &&
                                       !cloudFileTokensFound && !cloudListingHasBlobs;
@@ -2959,6 +2852,175 @@ static bool SyncFromCloudInner(uint32_t accountId, uint32_t appId, bool isSweep)
                 appId, seeded, g_provider->Name());
         }
     }
+}
+
+static bool SyncFromCloudInner(uint32_t accountId, uint32_t appId, bool isSweep) {
+    if (!g_provider || !g_provider->IsAuthenticated()) return false;
+    // appId=0 is the account-scope sentinel; per-app reconcile must not run on it.
+    if (appId == CloudIntercept::kAccountScopeAppId) return false;
+
+    auto syncStart = std::chrono::steady_clock::now();
+    bool hadNewer = false;
+    bool cloudHadNewerCN = false;
+    bool cloudCNFound = false;
+    bool cloudRootTokensFound = false;
+    bool cloudFileTokensFound = false;
+    std::unordered_set<std::string> cloudFileTokenNames;
+    uint64_t localCN = 0;
+    uint64_t cloudCN = 0;
+    std::string storagePath = LocalStoragePath(accountId, appId);
+    {
+        std::error_code ec;
+        std::filesystem::create_directories(FileUtil::Utf8ToPath(storagePath), ec);
+        if (ec) {
+            LOG("[CloudStorage] SyncFromCloud app %u: failed to create local storage "
+                "dir %s: %s -- aborting sync", appId, storagePath.c_str(), ec.message().c_str());
+            return false;
+        }
+    }
+    std::unordered_set<std::string> originalRootTokens;
+    std::unordered_map<std::string, std::string> originalFileTokens;
+    std::unordered_set<std::string> mergedCloudRootTokens;
+    std::unordered_map<std::string, std::string> mergedCloudFileTokens;
+    bool haveOriginalTokenMetadata = false;
+    bool haveMergedCloudRootTokens = false;
+    bool haveMergedCloudFileTokens = false;
+    bool rolledBackNewerCloudState = false;
+
+    // Sync CN: take max of local and cloud.
+    if (!SyncCloudCN(accountId, appId, isSweep, localCN, cloudCN, cloudCNFound,
+                     hadNewer, cloudHadNewerCN)) return false;
+
+    // Snapshot unconditionally so rollbackNewerCloudState can always restore.
+    originalRootTokens = LocalMetadataStore::LoadRootTokens(accountId, appId);
+    originalFileTokens = LocalMetadataStore::LoadFileTokens(accountId, appId);
+    haveOriginalTokenMetadata = true;
+
+    bool cnPersisted = false; // set true after deferred SetChangeNumber succeeds
+    auto rollbackNewerCloudState = [&](const char* reason) {
+        if (cnPersisted) {
+            uint64_t currentCN = LocalStorage::GetChangeNumber(accountId, appId);
+            if (currentCN == cloudCN) {
+                LocalStorage::SetChangeNumber(accountId, appId, localCN);
+            } else {
+                LOG("[CloudStorage] SyncFromCloud app %u: preserving local CN=%llu during rollback; expected cloud CN=%llu",
+                    appId, currentCN, cloudCN);
+            }
+        }
+        // Vacuously true when nothing was merged; otherwise must be set
+        // explicitly by a successful Save below.
+        bool rootRolledBack = !haveMergedCloudRootTokens;
+        bool fileRolledBack = !haveMergedCloudFileTokens;
+        if (haveOriginalTokenMetadata) {
+            if (haveMergedCloudRootTokens) {
+                if (LocalMetadataStore::LoadRootTokens(accountId, appId) == mergedCloudRootTokens) {
+                    if (LocalMetadataStore::SaveRootTokens(accountId, appId, originalRootTokens)) {
+                        rootRolledBack = true;
+                    } else {
+                        LOG("[CloudStorage] SyncFromCloud app %u: rollback SaveRootTokens failed -- merged tokens remain on disk",
+                            appId);
+                    }
+                } else {
+                    LOG("[CloudStorage] SyncFromCloud app %u: rollback skipped for root tokens -- disk set no longer matches merged snapshot",
+                        appId);
+                }
+            }
+            if (haveMergedCloudFileTokens) {
+                if (LocalMetadataStore::LoadFileTokens(accountId, appId) == mergedCloudFileTokens) {
+                    if (LocalMetadataStore::SaveFileTokens(accountId, appId, originalFileTokens)) {
+                        fileRolledBack = true;
+                    } else {
+                        LOG("[CloudStorage] SyncFromCloud app %u: rollback SaveFileTokens failed -- merged tokens remain on disk",
+                            appId);
+                    }
+                } else {
+                    LOG("[CloudStorage] SyncFromCloud app %u: rollback skipped for file tokens -- disk set no longer matches merged snapshot",
+                        appId);
+                }
+            }
+        }
+        cloudHadNewerCN = false;
+        hadNewer = false;
+        rolledBackNewerCloudState = rootRolledBack && fileRolledBack;
+        LOG("[CloudStorage] SyncFromCloud app %u: rolled back newer cloud state because %s (root=%d file=%d)",
+            appId, reason, (int)rootRolledBack, (int)fileRolledBack);
+    };
+
+    // Sync root_token: merge cloud tokens into local set.
+    if (!SyncRootTokensFromCloud(accountId, appId, isSweep, cloudHadNewerCN,
+                                 cloudRootTokensFound, hadNewer, mergedCloudRootTokens,
+                                 haveMergedCloudRootTokens)) return false;
+
+    // 2b. Sync file_tokens: merge cloud file-token mappings into local.
+    // Get valid root tokens for validation (merged set from step 2).
+    if (!SyncFileTokensFromCloud(accountId, appId, isSweep, cloudHadNewerCN,
+                                 cloudFileTokensFound, cloudFileTokenNames, mergedCloudFileTokens,
+                                 haveMergedCloudFileTokens, hadNewer)) return false;
+
+    // Download-only sync (uploads come from Steam's batch flow). Bounded by
+    // BLOB_SYNC_TIMEOUT_SEC.
+    std::string blobPrefix = std::to_string(accountId) + "/" +
+                             std::to_string(appId) + "/blobs/";
+    std::vector<ICloudProvider::FileInfo> cloudBlobs;
+    // Distinguishes a verified-complete listing from a truncated one;
+    // prune/recovery refuse to run on incomplete listings.
+    bool cloudListComplete = false;
+    // Suppressed under cloudHadNewerCN so promote/rollback runs to completion.
+    if (!cloudHadNewerCN &&
+        !SweepShouldYield(isSweep, "SyncFromCloud (pre-list)")) return false;
+    bool cloudListSucceeded = g_provider->ListChecked(blobPrefix, cloudBlobs, &cloudListComplete);
+    if (!cloudListSucceeded) {
+        if (cloudHadNewerCN) {
+            rollbackNewerCloudState("blob listing failed");
+        }
+        LOG("[CloudStorage] SyncFromCloud app %u: provider blob listing failed; skipping blob download/prune/recovery",
+            appId);
+        cloudBlobs.clear();
+        cloudListComplete = false;
+    } else if (!cloudListComplete) {
+        LOG("[CloudStorage] SyncFromCloud app %u: provider blob listing returned partial results "
+            "(e.g. recursion cap); downloads proceed but prune/gap-repair are skipped",
+            appId);
+    }
+
+    if (cloudListSucceeded && cloudListComplete) CleanupAppRootMetadata(accountId, appId);
+
+    std::unordered_set<std::string> cloudBlobNames;  // filenames covered by manifest
+    bool cloudListingHasBlobs = false;  // true if cloud has ANY blob (CAS or legacy)
+    Manifest syncManifest;
+    PrepareBlobSyncSets(accountId, appId, cloudBlobs, cloudListSucceeded, cloudListComplete,
+                        cloudBlobNames, cloudListingHasBlobs, syncManifest);
+
+    // Download: manifest-driven (CAS) or listing-driven (legacy).
+    BlobDownloadResult dlResult = DownloadAndPromoteBlobs(
+        accountId, appId, isSweep, cloudHadNewerCN, cloudCN, cnPersisted, cloudBlobs, syncManifest);
+    int downloaded = dlResult.downloaded, skipped = dlResult.skipped, failed = dlResult.failed;
+    bool timedOut = dlResult.timedOut;
+        if (cloudHadNewerCN && (failed > 0 || timedOut)) {
+            rollbackNewerCloudState("blob sync was incomplete");
+        }
+        if (downloaded > 0 && !rolledBackNewerCloudState) {
+            LOG("[CloudStorage] SyncFromCloud app %u: downloaded %d blobs from cloud (skipped %d cached)",
+                appId, downloaded, skipped);
+            hadNewer = true;
+        }
+        // Prune requires a verified-complete listing; a partial listing
+        // would silently delete blobs that exist above the recursion cap.
+        if (cloudHadNewerCN && cloudListSucceeded && cloudListComplete && !cloudBlobNames.empty()) {
+            RemoveLocalBlobsNotInCloud(accountId, appId, cloudBlobNames, g_localRoot);
+        } else if (cloudHadNewerCN && cloudListSucceeded && cloudListComplete && cloudBlobNames.empty()) {
+            LOG("[CloudStorage] SyncFromCloud app %u: empty blob listing is not explicit enough to prune local blobs",
+                appId);
+        } else if (cloudHadNewerCN && cloudListSucceeded && !cloudListComplete) {
+            LOG("[CloudStorage] SyncFromCloud app %u: skipping local-blob prune because provider listing was incomplete",
+                appId);
+        }
+
+    // Gap-repair from local cache; verified-complete listing only (an incomplete sub-tree looks identical to empty).
+    GapRepairProviderFromLocalCache(
+        accountId, appId, storagePath, localCN, cloudListSucceeded, cloudListComplete,
+        cloudCNFound, cloudRootTokensFound, cloudFileTokensFound, cloudListingHasBlobs,
+        cloudBlobNames);
 
     auto totalMs = std::chrono::duration_cast<std::chrono::milliseconds>(
         std::chrono::steady_clock::now() - syncStart).count();
