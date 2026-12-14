@@ -310,6 +310,36 @@ static void CleanLdPreload()
         setenv("LD_PRELOAD", cleaned.c_str(), 1);
 }
 
+// Stats flush on clean exit. Registered with atexit at init end (below):
+// that registers AFTER Steam's own exit handler, so in the LIFO atexit
+// chain this runs first -- Steam's handler _exits right after its cleanup,
+// which would otherwise skip this library's destructor entirely in the
+// main client. The __destructor OnUnload remains the dlclose backstop;
+// the once-guard keeps the flush single-run across both paths.
+static std::atomic<bool> g_exitFlushed{false};
+static void FlushStatsOnExit()
+{
+    if (g_exitFlushed.exchange(true, std::memory_order_acq_rel)) return;
+    if (!g_initialized.load(std::memory_order_acquire)) return;
+    // Bounded wait: a wedged fsync must not hang Steam's exit -- detach on
+    // timeout, same discipline as the poller join in BeginShutdown. The
+    // resulting push registers with InflightSyncScope, drained by
+    // CloudStorage::Shutdown in OnUnload.
+    auto done = std::make_shared<std::atomic<bool>>(false);
+    std::thread flusher([done] {
+        StatsHandlers::Shutdown();
+        done->store(true, std::memory_order_release);
+    });
+    for (int i = 0; i < 300 && !done->load(std::memory_order_acquire); ++i)
+        usleep(10000); // 10ms, up to 3s total
+    if (done->load(std::memory_order_acquire)) {
+        flusher.join();
+    } else {
+        DebugLog("[CR] OnUnload: stats flush wedged -- detaching\n");
+        flusher.detach();
+    }
+}
+
 static void DoInit()
 {
     DebugLog("[CR] DoInit: version=" CR_VERSION_STRING " finding steamclient.so in /proc/self/maps\n");
@@ -412,6 +442,7 @@ static void DoInit()
     SteamKvInjector::Init();
 
     g_initialized.store(true, std::memory_order_release);
+    atexit(FlushStatsOnExit);
     DebugLog("[CR] DoInit: SUCCESS\n");
     Log::Info("CloudRedirect initialized successfully (all hooks active)");
     // Load popup, gated by the notifications_enabled toggle ("show a desktop
@@ -794,25 +825,8 @@ static void OnUnload()
     // No-op (sync-icon state writer was never wired up); kept for contract.
     CloudIntercept::FlushPendingSyncStates();
 
-    // End active sessions and flush dirty stats to disk; the resulting push
-    // registers with InflightSyncScope, which CloudStorage::Shutdown drains.
-    // Bounded wait: a wedged fsync must not hang Steam's exit -- detach on
-    // timeout, same discipline as the poller join in BeginShutdown.
-    if (g_initialized.load(std::memory_order_acquire)) {
-        auto done = std::make_shared<std::atomic<bool>>(false);
-        std::thread flusher([done] {
-            StatsHandlers::Shutdown();
-            done->store(true, std::memory_order_release);
-        });
-        for (int i = 0; i < 300 && !done->load(std::memory_order_acquire); ++i)
-            usleep(10000); // 10ms, up to 3s total
-        if (done->load(std::memory_order_acquire)) {
-            flusher.join();
-        } else {
-            DebugLog("[CR] OnUnload: stats flush wedged -- detaching\n");
-            flusher.detach();
-        }
-    }
+    // End active sessions and flush dirty stats to disk/cloud.
+    FlushStatsOnExit();
 
     // Shut down cloud storage (signals workers, drains queue with timeout)
     CloudStorage::Shutdown();
