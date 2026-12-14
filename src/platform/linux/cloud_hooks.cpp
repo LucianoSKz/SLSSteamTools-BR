@@ -481,6 +481,9 @@ static void InstallSerializeObserver64(uintptr_t steamclientBase, size_t steamcl
 void CloudHooks::InstallGamesPlayedObserver(uintptr_t steamclientBase, size_t steamclientSize) {
 #if defined(__x86_64__)
     InstallSerializeObserver64(steamclientBase, steamclientSize);
+    // LivePlaytime drives 32-bit steamclient internals only; on 64-bit the
+    // playtime reaches the client on the next boot's GetLastPlayedTimes.
+    LOG("[Stats] LivePlaytime: live UI push unavailable on 64-bit; playtime applies on next boot");
 #else
     if (!g_serializeToArray) {
         LOG("[GamesPlayed] serializer not resolved -- playtime tracking disabled");
