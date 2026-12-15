@@ -326,17 +326,28 @@ static void FlushStatsOnExit()
     // resulting push registers with InflightSyncScope, drained by
     // CloudStorage::Shutdown in OnUnload.
     auto done = std::make_shared<std::atomic<bool>>(false);
-    std::thread flusher([done] {
-        StatsHandlers::Shutdown();
-        done->store(true, std::memory_order_release);
-    });
+    std::unique_ptr<std::thread> flusher;
+    try {
+        flusher = std::make_unique<std::thread>([done] {
+            StatsHandlers::Shutdown();
+            done->store(true, std::memory_order_release);
+        });
+    } catch (...) {
+        DebugLog("[CR] exit: stats flush thread failed -- flushing inline\n");
+        try {
+            StatsHandlers::Shutdown();
+        } catch (...) {
+            DebugLog("[CR] exit: inline stats flush threw\n");
+        }
+        return;
+    }
     for (int i = 0; i < 300 && !done->load(std::memory_order_acquire); ++i)
         usleep(10000); // 10ms, up to 3s total
     if (done->load(std::memory_order_acquire)) {
-        flusher.join();
+        flusher->join();
     } else {
-        DebugLog("[CR] OnUnload: stats flush wedged -- detaching\n");
-        flusher.detach();
+        DebugLog("[CR] exit: stats flush wedged -- detaching\n");
+        flusher->detach();
     }
 }
 
