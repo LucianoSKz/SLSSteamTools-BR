@@ -7,6 +7,7 @@
 #include <utility>
 #include <cstdint>
 #include <memory>
+#include <mutex>
 
 class S3Provider : public ICloudProvider {
 public:
@@ -32,7 +33,10 @@ public:
     bool RemoveVersion(const std::string& path,
                        const std::string& versionId) override;
 
-    const std::string& LastUploadVersionId() const { return m_lastUploadVersionId; }
+    std::string LastUploadVersionId() const {
+        std::lock_guard<std::mutex> lock(m_lastUploadVersionIdMtx);
+        return m_lastUploadVersionId;
+    }
 
 protected:
     virtual bool ParseExtraCredentials(const std::string& /*json*/) { return true; }
@@ -52,6 +56,7 @@ protected:
     bool m_signPayload = false;
     bool m_versioningEnabled = false;
     bool m_ready = false;
+    mutable std::mutex m_lastUploadVersionIdMtx;
     std::string m_lastUploadVersionId;
 
     size_t m_multipartThreshold = 64ull * 1024 * 1024;
@@ -61,6 +66,8 @@ protected:
     std::unique_ptr<IHttpTransport> m_transport;
 
 private:
+    void SetLastUploadVersionId(std::string viewId);
+    void ClearLastUploadVersionId();
     std::string ToObjectKey(const std::string& relPath) const;
     std::string CanonicalUri(const std::string& objectKey) const;
 

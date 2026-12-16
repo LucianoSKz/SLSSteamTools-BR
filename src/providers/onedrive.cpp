@@ -97,6 +97,32 @@ std::string OneDriveProvider::BuildAccountFolderPath(uint32_t accountId) {
     return "/v1.0/me/drive/root:/" + EncodePath(raw) + ":";
 }
 
+// Graph returns literal item names; only undo legacy %-encoding (double-encoded
+// uploads). Unlike UrlDecode this must not turn '+' into a space.
+static std::string DecodeItemName(const std::string& name) {
+    std::string out;
+    out.reserve(name.size());
+    auto hexVal = [](char c) -> int {
+        if (c >= '0' && c <= '9') return c - '0';
+        if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+        if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+        return -1;
+    };
+    for (size_t i = 0; i < name.size(); ++i) {
+        if (name[i] == '%' && i + 2 < name.size()) {
+            int hi = hexVal(name[i + 1]);
+            int lo = hexVal(name[i + 2]);
+            if (hi >= 0 && lo >= 0) {
+                out += static_cast<char>(hi * 16 + lo);
+                i += 2;
+                continue;
+            }
+        }
+        out += name[i];
+    }
+    return out;
+}
+
 // Recursive children listing by item ID.
 bool OneDriveProvider::ListChildrenById(const std::string& itemId, const std::string& prefix,
                                           std::vector<RemoteFile>& out,
@@ -122,8 +148,7 @@ bool OneDriveProvider::ListChildrenById(const std::string& itemId, const std::st
         auto& items = j["value"];
         for (size_t i = 0; i < items.size(); ++i) {
             auto& item = items[i];
-            // Existing files may have double-encoded names.
-            std::string name = UrlDecode(item["name"].str());
+            std::string name = DecodeItemName(item["name"].str());
             std::string path = prefix.empty() ? name : prefix + "/" + name;
 
         if (!item["folder"].isNull()) {
@@ -256,7 +281,7 @@ OneDriveProvider::SearchByName(const std::string& filename, bool* outSupported) 
         auto& items = j["value"];
         for (size_t i = 0; i < items.size(); ++i) {
             auto& item = items[i];
-            std::string name = UrlDecode(item["name"].str());
+            std::string name = DecodeItemName(item["name"].str());
             if (name != filename) continue; // search is fuzzy; require exact name
 
             std::string parentPath = item["parentReference"]["path"].str();

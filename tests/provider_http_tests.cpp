@@ -1254,6 +1254,7 @@ void TestOneDriveListPaginationAndDecode() {
     FakeOneDrive drive;
     drive.pageCap = 2;
     drive.PlantFile({"CloudRedirect", "4242", "777"}, "a%20b.sav", "1", 1700000100);
+    drive.PlantFile({"CloudRedirect", "4242", "777"}, "a+b.sav", "1", 1700000150);
     drive.PlantFile({"CloudRedirect", "4242", "777"}, "f2.sav", "22", 1700000200);
     drive.PlantFile({"CloudRedirect", "4242", "777", "sub"}, "deep.sav", "333", 1700000300);
     auto prov = InitOneDriveProvider(drive, "/fake/od.json", (int64_t)time(nullptr) + 3600);
@@ -1262,13 +1263,14 @@ void TestOneDriveListPaginationAndDecode() {
     bool complete = false;
     CHECK0(prov->ListChecked("4242/777/", files, &complete));
     CHECK0(complete);
-    CHECK0(files.size() == 3);
-    bool sawDecoded = false, sawDeep = false;
+    CHECK0(files.size() == 4);
+    bool sawDecoded = false, sawDeep = false, sawPlus = false;
     for (const auto& f : files) {
         if (f.path == "4242/777/a b.sav") sawDecoded = true;
+        if (f.path == "4242/777/a+b.sav") sawPlus = true;
         if (f.path == "4242/777/sub/deep.sav") sawDeep = true;
     }
-    CHECK0(sawDecoded && sawDeep);
+    CHECK0(sawDecoded && sawDeep && sawPlus);
 
     files.clear();
     CHECK0(prov->ListChecked("4242/777/sub/", files, &complete));

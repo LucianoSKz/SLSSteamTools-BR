@@ -77,7 +77,7 @@ using AutoCloudUtil::WildcardMatchInsensitive;
 
 // Lexical-only check so first writes work before the per-app blob directory exists on disk.
 static std::string ValidateFilename(const std::string& appRoot, const std::string& filename) {
-    if (!IsSafeRelativePath(filename)) {
+    if (filename.empty() || !IsSafeRelativePath(filename)) {
         LOG("BLOCKED path traversal: filename='%s' root='%s'",
             filename.c_str(), appRoot.c_str());
         return {};

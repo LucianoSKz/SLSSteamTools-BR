@@ -451,7 +451,8 @@ static void WorkerLoop(int threadId) {
         if (faulted) {
             success = false;
             requeued = false;
-            droppedAsStale = true;
+            // Not stale: fall through to failedWorkItems so drain can retry.
+            droppedAsStale = false;
         }
 
         if (success)

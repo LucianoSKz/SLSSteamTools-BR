@@ -312,17 +312,27 @@ bool CloudProviderBase::InitSession(const std::string& tokenPath) {
 }
 
 bool CloudProviderBase::Init(const std::string& configPath) {
-    if (m_initialized) return true;
-    m_initialized = InitSession(configPath);
-    if (m_initialized)
+    {
+        std::lock_guard<std::mutex> lock(m_mtx);
+        if (m_initialized) return true;
+    }
+    bool initialized = InitSession(configPath);
+    {
+        std::lock_guard<std::mutex> lock(m_mtx);
+        m_initialized = initialized;
+    }
+    if (initialized)
         LOG("%s Initialized (tokens: %s)", ProviderTag(), configPath.c_str());
     else
         LOG("%s Init failed", ProviderTag());
-    return m_initialized;
+    return initialized;
 }
 
 void CloudProviderBase::Shutdown() {
-    m_initialized = false;
+    {
+        std::lock_guard<std::mutex> lock(m_mtx);
+        m_initialized = false;
+    }
     // Transport stays alive until unique_ptr destructor (after inflight drain).
     LOG("%s Shutdown", ProviderTag());
 }

@@ -240,6 +240,14 @@ S3Provider::ChecksumHeader(const uint8_t* data, size_t len) const {
     return {{ "x-amz-checksum-sha256", crypto::Sha256Base64(data, len) }};
 }
 
+void S3Provider::SetLastUploadVersionId(std::string viewId) {
+    std::lock_guard<std::mutex> lock(m_lastUploadVersionIdMtx);
+    m_lastUploadVersionId = std::move(viewId);
+}
+void S3Provider::ClearLastUploadVersionId() {
+    std::lock_guard<std::mutex> lock(m_lastUploadVersionIdMtx);
+    m_lastUploadVersionId.clear();
+}
 bool S3Provider::Upload(const std::string& path, const uint8_t* data, size_t len) {
     const std::string objectKey = ToObjectKey(path);
 
@@ -250,11 +258,11 @@ bool S3Provider::Upload(const std::string& path, const uint8_t* data, size_t len
     HttpUtil::HttpResp r = SignedRequest("PUT", objectKey, "", body,
                                          ChecksumHeader(data, len));
     if (r.status != 200) {
-        m_lastUploadVersionId.clear();
+        ClearLastUploadVersionId();
         return false;
     }
     auto it = r.headers.find("x-amz-version-id");
-    m_lastUploadVersionId = (it != r.headers.end()) ? it->second : std::string();
+    SetLastUploadVersionId((it != r.headers.end()) ? it->second : std::string());
     return true;
 }
 
@@ -515,13 +523,13 @@ bool S3Provider::MultipartComplete(const std::string& objectKey, const std::stri
 
     std::string query = "uploadId=" + HttpUtil::UrlEncode(uploadId, false);
     HttpUtil::HttpResp r = SignedRequest("POST", objectKey, query, body);
-    if (r.status != 200) { m_lastUploadVersionId.clear(); return false; }
+    if (r.status != 200) { ClearLastUploadVersionId(); return false; }
     if (r.body.find("<Error>") != std::string::npos) {
-        m_lastUploadVersionId.clear();
+        ClearLastUploadVersionId();
         return false;
     }
     auto it = r.headers.find("x-amz-version-id");
-    m_lastUploadVersionId = (it != r.headers.end()) ? it->second : std::string();
+    SetLastUploadVersionId((it != r.headers.end()) ? it->second : std::string());
     return true;
 }
 
@@ -533,7 +541,7 @@ void S3Provider::MultipartAbort(const std::string& objectKey, const std::string&
 
 bool S3Provider::UploadMultipart(const std::string& objectKey, const uint8_t* data, size_t len) {
     std::string uploadId = MultipartCreate(objectKey);
-    if (uploadId.empty()) { m_lastUploadVersionId.clear(); return false; }
+    if (uploadId.empty()) { ClearLastUploadVersionId(); return false; }
 
     std::vector<std::string> etags;
     etags.reserve(len / m_partSize + 1);
@@ -545,7 +553,7 @@ bool S3Provider::UploadMultipart(const std::string& objectKey, const uint8_t* da
                                                data + off, chunk);
         if (etag.empty()) {
             MultipartAbort(objectKey, uploadId);
-            m_lastUploadVersionId.clear();
+            ClearLastUploadVersionId();
             return false;
         }
         etags.push_back(std::move(etag));

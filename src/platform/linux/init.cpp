@@ -25,6 +25,8 @@ const char* CR_GetVersion() { return CR_VERSION_STRING; }
 #include <unistd.h>
 #include <fcntl.h>
 #include <sys/stat.h>
+#include <sys/wait.h>
+#include <cerrno>
 #include <signal.h>
 #include <setjmp.h>
 #include <ucontext.h>
@@ -261,13 +263,21 @@ static void Notify(const char* msg, bool critical = false)
     // Fallback: fork+notify-send (works outside pressure-vessel).
     pid_t pid = fork();
     if (pid == 0) {
-        if (critical)
-            execlp("notify-send", "notify-send", "-u", "critical", "SLSsteam+CloudRedirect", msg, nullptr);
-        else
-            execlp("notify-send", "notify-send", "-t", "5000", "-u", "normal", "SLSsteam+CloudRedirect", msg, nullptr);
-        _exit(1);
+        // Double-fork: the notifier is orphaned and reaped by init, so it
+        // never lingers as a zombie under the Steam client.
+        if (fork() == 0) {
+            if (critical)
+                execlp("notify-send", "notify-send", "-u", "critical", "SLSsteam+CloudRedirect", msg, nullptr);
+            else
+                execlp("notify-send", "notify-send", "-t", "5000", "-u", "normal", "SLSsteam+CloudRedirect", msg, nullptr);
+        }
+        _exit(0);
     }
-    // Parent: don't wait -- reap asynchronously via SIGCHLD (default ignore)
+    if (pid > 0) {
+        int status = 0;
+        while (waitpid(pid, &status, 0) < 0 && errno == EINTR) {
+        }
+    }
 }
 
 static std::string GetProcessName()

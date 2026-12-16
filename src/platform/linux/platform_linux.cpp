@@ -3,6 +3,7 @@
 #include <cstring>
 #include <cerrno>
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <thread>
 #include <unistd.h>
@@ -48,7 +49,9 @@ public:
     }
     
     bool AtomicWriteBinary(const std::string& path, const void* data, size_t len) override {
-        std::string tmp = path + ".tmp";
+        static std::atomic<uint32_t> s_seq{0};
+        std::string tmp = path + ".tmp." + std::to_string(getpid()) + "." +
+                          std::to_string(s_seq.fetch_add(1, std::memory_order_relaxed));
 
         int fd = open(tmp.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
         if (fd < 0) return false;
@@ -66,7 +69,7 @@ public:
         }
 
         if (fsync(fd) != 0) { close(fd); unlink(tmp.c_str()); return false; }
-        close(fd);
+        if (close(fd) != 0) { unlink(tmp.c_str()); return false; }
 
         if (rename(tmp.c_str(), path.c_str()) != 0) {
             unlink(tmp.c_str());

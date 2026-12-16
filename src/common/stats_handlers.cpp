@@ -167,6 +167,7 @@ std::optional<std::vector<uint8_t>> HandleLegacyGetUserStats(
     // AppID is lower 24 bits of game_id
     uint32_t appId = (uint32_t)(gameId & 0xFFFFFF);
     if (appId == 0) return std::nullopt; // pass through
+    if (!IsNamespaceApp(appId)) return std::nullopt; // pass through
 
     uint32_t clientCrc = 0;
     auto* f2 = PB::FindField(fields, 2);
@@ -266,6 +267,7 @@ std::optional<std::vector<uint8_t>> HandleLegacyStoreUserStats2(
 
     uint32_t appId = (uint32_t)(gameId & 0xFFFFFF);
     if (appId == 0) return std::nullopt;
+    if (!IsNamespaceApp(appId)) return std::nullopt; // pass through
 
     bool explicitReset = false;
     auto* f5 = PB::FindField(fields, 5);

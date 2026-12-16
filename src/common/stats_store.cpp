@@ -1073,22 +1073,21 @@ static bool ExportNativeStats(uint32_t appId, const AppStats& stats) {
 
     fs::path statsPath = statsDir /
         ("UserGameStats_" + std::to_string(accountId) + "_" + std::to_string(appId) + ".bin");
-    std::ofstream f(statsPath, std::ios::binary | std::ios::trunc);
-    if (!f.good()) {
-        LOG("[Stats] ExportNativeStats app=%u: failed to open %s",
-            appId, statsPath.string().c_str());
+    if (!FileUtil::AtomicWriteBinary(FileUtil::PathToUtf8(statsPath),
+                                     bkv.Data().data(), bkv.Data().size())) {
+        LOG("[Stats] ExportNativeStats app=%u: failed to write %s",
+            appId, FileUtil::PathToUtf8(statsPath).c_str());
         return false;
     }
-    f.write(reinterpret_cast<const char*>(bkv.Data().data()), bkv.Data().size());
-    f.close();
 
     // Schema too, if available (Steam needs it for achievement names/icons).
     if (!stats.schema.empty()) {
         fs::path schemaPath = statsDir /
             ("UserGameStatsSchema_" + std::to_string(appId) + ".bin");
-        std::ofstream sf(schemaPath, std::ios::binary | std::ios::trunc);
-        if (sf.good())
-            sf.write(reinterpret_cast<const char*>(stats.schema.data()), stats.schema.size());
+        if (!FileUtil::AtomicWriteBinary(FileUtil::PathToUtf8(schemaPath),
+                                         stats.schema.data(), stats.schema.size()))
+            LOG("[Stats] ExportNativeStats app=%u: failed to write %s",
+                appId, FileUtil::PathToUtf8(schemaPath).c_str());
     }
 
     LOG("[Stats] ExportNativeStats app=%u: wrote %zu bytes (%zu stats, %zu ach blocks)",
@@ -1704,6 +1703,7 @@ static bool LoadAppStatsImpl(uint32_t appId, AppStats& out, uint32_t acct,
     }
     if (mergedCloud) {
         haveLocal = true;
+        std::lock_guard<std::mutex> wm(WriteMutexFor(appId));
         WriteAppStats(appId, out, false, /*bypassDiskMerge=*/false, acct);
     }
 
