@@ -139,7 +139,7 @@ Name=CloudRedirect
 GenericName=Gerenciador de saves na nuvem
 Comment=Redireciona o Steam Cloud para provedores externos
 Exec="$CloudRedirectAppDir/cloud-redirect-ui"
-Icon=cloudredirect
+Icon=$IconRoot/256x256/apps/cloudredirect.png
 Terminal=false
 Categories=Game;
 EOF
