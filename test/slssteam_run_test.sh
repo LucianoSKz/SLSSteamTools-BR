@@ -92,6 +92,7 @@ bash -n "$home2/.steam/steam/steam.sh" || { echo "wrapper invalido"; exit 1; }
 home3="$tmp/home3"
 preparar_home "$home3"
 rm -f "$home3/.steam/steam/.steam-enable-steamrt64-client"
+# shellcheck disable=SC2016
 printf 'if [ ! -e "$STEAMROOT/.steam-disable-steamrt64-client" ]; then\n    exec "$STEAMROOT/steamrt64/steam" "$@"\nfi\n' >>"$home3/.steam/steam/steam.sh"
 rodar "$home3"
 grep -q 'INJECT_SLS=' "$home3/.steam/steam/steam.sh" || { cat "$tmp/out"; echo "cliente 64-bit padrao (sem marcador) nao aceito"; exit 1; }
