@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pud)"
 script="$root/scripts/slssteam-run.sh"
 tmp="$(mktemp -d)"
 trap 'rm -rf "$tmp"' EXIT
@@ -88,5 +88,12 @@ rodar "$home2"
 grep -q 'INJECT_CR=' "$home2/.steam/steam/steam.sh" || { cat "$tmp/out"; echo "CR nao injetado no wrapper"; exit 1; }
 bash -n "$home2/.steam/steam/steam.sh" || { echo "wrapper invalido"; exit 1; }
 [ "$(grep -c 'INJECT_SLS=' "$home2/.steam/steam/steam.sh")" = "1" ] || { cat "$tmp/out"; echo "SLS duplicado no wrapper"; exit 1; }
+
+home3="$tmp/home3"
+preparar_home "$home3"
+rm -f "$home3/.steam/steam/.steam-enable-steamrt64-client"
+printf 'if [ ! -e "$STEAMROOT/.steam-disable-steamrt64-client" ]; then\n    exec "$STEAMROOT/steamrt64/steam" "$@"\nfi\n' >>"$home3/.steam/steam/steam.sh"
+rodar "$home3"
+grep -q 'INJECT_SLS=' "$home3/.steam/steam/steam.sh" || { cat "$tmp/out"; echo "cliente 64-bit padrao (sem marcador) nao aceito"; exit 1; }
 
 echo "slssteam run test passed"

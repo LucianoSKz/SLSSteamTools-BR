@@ -31,7 +31,12 @@ baixar() {
 }
 
 cliente_64() {
-    [ -x "$STEAM_DIR/steamrt64/steam" ] && [ -e "$STEAM_DIR/.steam-enable-steamrt64-client" ]
+    [ -x "$STEAM_DIR/steamrt64/steam" ] || return 1
+    if grep -q 'steam-disable-steamrt64-client' "$STEAM_DIR/steam.sh" 2>/dev/null; then
+        [ ! -e "$STEAM_DIR/.steam-disable-steamrt64-client" ]
+    else
+        [ -e "$STEAM_DIR/.steam-enable-steamrt64-client" ]
+    fi
 }
 
 arq_sls() {

@@ -83,9 +83,12 @@ rodar_slssteam() {
 }
 
 exigir_cliente_64() {
-    if [ ! -x "$SteamInstallDir/steamrt64/steam" ] \
-        || [ ! -e "$SteamInstallDir/.steam-enable-steamrt64-client" ]; then
-        die "cliente 64-bit da Steam nao esta ativo em $SteamInstallDir"
+    local msg="cliente 64-bit da Steam nao esta ativo em $SteamInstallDir"
+    [ -x "$SteamInstallDir/steamrt64/steam" ] || die "$msg"
+    if grep -q 'steam-disable-steamrt64-client' "$SteamInstallDir/steam.sh" 2>/dev/null; then
+        [ ! -e "$SteamInstallDir/.steam-disable-steamrt64-client" ] || die "$msg"
+    else
+        [ -e "$SteamInstallDir/.steam-enable-steamrt64-client" ] || die "$msg"
     fi
 }
 
