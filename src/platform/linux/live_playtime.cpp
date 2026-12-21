@@ -3,8 +3,11 @@
 #include "stats_eligibility.h"
 #include "log.h"
 
+#include <algorithm>
 #include <atomic>
+#include <cinttypes>
 #include <cstdint>
+#include <cstdio>
 #include <cstring>
 #include <mutex>
 #include <queue>
@@ -105,15 +108,41 @@ static const uint8_t kDtorB[] = {0x57,0x56,0xE8,0,0,0,0,0x81,0xC6,0,0,0,0,0x53,0
 static const uint8_t kDtorM[] = {1,1,1,0,0,0,0,1,1,0,0,0,0,1,1,1,1,1,1,1,1};
 #endif
 
-static void* ScanSig(uintptr_t base, size_t size, const uint8_t* b, const uint8_t* m, size_t len) {
-    if (size < len) return nullptr;
-    const uint8_t* s = (const uint8_t*)base;
-    const uint8_t* end = s + size - len;
-    for (; s <= end; ++s) {
-        bool ok = true;
-        for (size_t i = 0; i < len; ++i)
-            if (m[i] && s[i] != b[i]) { ok = false; break; }
-        if (ok) return (void*)s;
+struct MemRange { uintptr_t start; uintptr_t end; };
+
+// The module span contains guard holes (---p) between segments, so every scan
+// walks only the readable mappings; adjacent ones are merged into one range.
+static std::vector<MemRange> ReadableRanges(uintptr_t base, size_t size) {
+    std::vector<MemRange> ranges;
+    FILE* f = fopen("/proc/self/maps", "r");
+    if (!f) return ranges;
+    const uintptr_t lo = base, hi = base + size;
+    char line[512];
+    while (fgets(line, sizeof(line), f)) {
+        uintptr_t a = 0, b = 0;
+        char perms[5] = {};
+        if (sscanf(line, "%" SCNxPTR "-%" SCNxPTR " %4s", &a, &b, perms) < 3) continue;
+        if (perms[0] != 'r' || b <= lo || a >= hi) continue;
+        a = std::max(a, lo);
+        b = std::min(b, hi);
+        if (!ranges.empty() && ranges.back().end == a) ranges.back().end = b;
+        else ranges.push_back({a, b});
+    }
+    fclose(f);
+    return ranges;
+}
+
+static void* ScanSig(const std::vector<MemRange>& ranges, const uint8_t* b, const uint8_t* m, size_t len) {
+    for (const MemRange& r : ranges) {
+        if (r.end - r.start < len) continue;
+        const uint8_t* s = (const uint8_t*)r.start;
+        const uint8_t* end = s + (r.end - r.start) - len;
+        for (; s <= end; ++s) {
+            bool ok = true;
+            for (size_t i = 0; i < len; ++i)
+                if (m[i] && s[i] != b[i]) { ok = false; break; }
+            if (ok) return (void*)s;
+        }
     }
     return nullptr;
 }
@@ -217,27 +246,33 @@ static bool BuildTrampoline(uint8_t* hookPoint) {
 // 4. Descriptor: slot whose value is the raw Response vptr. On x86-64 several
 //    slots match (default instance among them), so also require a RIP-relative
 //    lea referencing the slot in the image; exactly one survives.
-static bool ResolveVtableAndDescriptor(uintptr_t base, size_t size) {
+static bool ResolveVtableAndDescriptor(const std::vector<MemRange>& ranges) {
     constexpr size_t kPtr = sizeof(void*);
-    const uint8_t* s = (const uint8_t*)base;
-    const uint8_t* end = s + size;
 
     auto findString = [&](const char* needle, size_t len) -> uintptr_t {
-        if (size < len) return 0;
-        const uint8_t* last = end - len;
-        for (const uint8_t* p = s; p <= last; ++p)
-            if (memcmp(p, needle, len) == 0) return (uintptr_t)p;
+        for (const MemRange& r : ranges) {
+            if (r.end - r.start < len) continue;
+            const uint8_t* last = (const uint8_t*)r.end - len;
+            for (const uint8_t* p = (const uint8_t*)r.start; p <= last; ++p)
+                if (memcmp(p, needle, len) == 0) return (uintptr_t)p;
+        }
         return 0;
     };
     auto findTypeinfo = [&](uintptr_t nameAddr) -> uintptr_t {
-        for (const uint8_t* p = s; p + kPtr <= end; p += kPtr)
-            if (*(const uintptr_t*)p == nameAddr) return (uintptr_t)p - kPtr;
+        for (const MemRange& r : ranges) {
+            const uint8_t* end = (const uint8_t*)r.end;
+            for (const uint8_t* p = (const uint8_t*)r.start; p + kPtr <= end; p += kPtr)
+                if (*(const uintptr_t*)p == nameAddr) return (uintptr_t)p - kPtr;
+        }
         return 0;
     };
     auto findVtable = [&](uintptr_t tiAddr) -> uintptr_t {
-        for (const uint8_t* p = s + kPtr; p + kPtr <= end; p += kPtr)
-            if (*(const uintptr_t*)p == tiAddr && *(const uintptr_t*)(p - kPtr) == 0)
-                return (uintptr_t)p + kPtr;
+        for (const MemRange& r : ranges) {
+            const uint8_t* end = (const uint8_t*)r.end;
+            for (const uint8_t* p = (const uint8_t*)r.start + kPtr; p + kPtr <= end; p += kPtr)
+                if (*(const uintptr_t*)p == tiAddr && *(const uintptr_t*)(p - kPtr) == 0)
+                    return (uintptr_t)p + kPtr;
+        }
         return 0;
     };
 
@@ -266,15 +301,18 @@ static bool ResolveVtableAndDescriptor(uintptr_t base, size_t size) {
     // then find the slot holding it.
     static const char kRawRttiName[] = "35CPlayer_GetLastPlayedTimes_Response";
     uintptr_t rawNameAddr = 0;
-    {
-        const uint8_t* last = end - (sizeof(kRawRttiName) - 1);
-        for (const uint8_t* p = s; p <= last; ++p) {
+    for (const MemRange& r : ranges) {
+        if (r.end - r.start < sizeof(kRawRttiName) - 1) continue;
+        const uint8_t* start = (const uint8_t*)r.start;
+        const uint8_t* last = (const uint8_t*)r.end - (sizeof(kRawRttiName) - 1);
+        for (const uint8_t* p = start; p <= last; ++p) {
             if (memcmp(p, kRawRttiName, sizeof(kRawRttiName) - 1) != 0) continue;
             // Distinguish from the CProtoBufMsg wrapper's RTTI
-            if (p > s && *(p - 1) == 'I') continue; // "...I35CPlayer..." is the wrapper
+            if (p > start && *(p - 1) == 'I') continue; // "...I35CPlayer..." is the wrapper
             rawNameAddr = (uintptr_t)p;
             break;
         }
+        if (rawNameAddr) break;
     }
     if (!rawNameAddr) {
         LOG("[Stats] LivePlaytime: raw Response RTTI name not found");
@@ -295,22 +333,28 @@ static bool ResolveVtableAndDescriptor(uintptr_t base, size_t size) {
 #if defined(__x86_64__)
     // lea r64,[rip+disp32] referencing a candidate slot, anywhere in image.
     auto leaReferences = [&](uintptr_t target) {
-        const uint8_t* last = end - 7;
-        for (const uint8_t* p = s; p <= last; ++p) {
-            if ((p[0] & 0xF8) != 0x48 || p[1] != 0x8D || (p[2] & 0xC7) != 0x05) continue;
-            int32_t disp;
-            memcpy(&disp, p + 3, 4);
-            if ((uintptr_t)(p + 7 + disp) == target) return true;
+        for (const MemRange& r : ranges) {
+            if (r.end - r.start < 7) continue;
+            const uint8_t* last = (const uint8_t*)r.end - 7;
+            for (const uint8_t* p = (const uint8_t*)r.start; p <= last; ++p) {
+                if ((p[0] & 0xF8) != 0x48 || p[1] != 0x8D || (p[2] & 0xC7) != 0x05) continue;
+                int32_t disp;
+                memcpy(&disp, p + 3, 4);
+                if ((uintptr_t)(p + 7 + disp) == target) return true;
+            }
         }
         return false;
     };
     int survivors = 0;
-    for (const uint8_t* p = s; p + kPtr <= end; p += kPtr) {
-        if (*(const uintptr_t*)p != rawVptr) continue;
-        if ((uintptr_t)p == rawVptr - kPtr) continue;  // vtable header slot itself
-        if (!leaReferences((uintptr_t)p)) continue;
-        descAddr = (uintptr_t)p;
-        ++survivors;
+    for (const MemRange& r : ranges) {
+        const uint8_t* end = (const uint8_t*)r.end;
+        for (const uint8_t* p = (const uint8_t*)r.start; p + kPtr <= end; p += kPtr) {
+            if (*(const uintptr_t*)p != rawVptr) continue;
+            if ((uintptr_t)p == rawVptr - kPtr) continue;  // vtable header slot itself
+            if (!leaReferences((uintptr_t)p)) continue;
+            descAddr = (uintptr_t)p;
+            ++survivors;
+        }
     }
     if (survivors != 1) {
         LOG("[Stats] LivePlaytime: descriptor slot ambiguous (%d survivors for raw vptr %p)",
@@ -318,11 +362,15 @@ static bool ResolveVtableAndDescriptor(uintptr_t base, size_t size) {
         return false;
     }
 #else
-    for (const uint8_t* p = s; p + kPtr <= end; p += kPtr) {
-        if (*(const uintptr_t*)p == rawVptr && (uintptr_t)p != rawVptr - kPtr) {
-            descAddr = (uintptr_t)p;
-            break;
+    for (const MemRange& r : ranges) {
+        const uint8_t* end = (const uint8_t*)r.end;
+        for (const uint8_t* p = (const uint8_t*)r.start; p + kPtr <= end; p += kPtr) {
+            if (*(const uintptr_t*)p == rawVptr && (uintptr_t)p != rawVptr - kPtr) {
+                descAddr = (uintptr_t)p;
+                break;
+            }
         }
+        if (descAddr) break;
     }
 #endif
     if (!descAddr) {
@@ -338,19 +386,21 @@ static bool ResolveVtableAndDescriptor(uintptr_t base, size_t size) {
 // The wrapper's D1 thunk: lea wrapVt; mov %rax,(%rdi); jmp base_dtor.
 // The base dtor is shared by every CProtoBufMsg instantiation (its prologue
 // sig matches several), so resolve it through this instantiation's thunk.
-static uintptr_t FindDtorViaThunk(uintptr_t base, size_t size) {
-    const uint8_t* s = (const uint8_t*)base;
-    const uint8_t* end = s + size - 15;
-    if (size < 15) return 0;
-    for (const uint8_t* p = s; p <= end; ++p) {
-        if ((p[0] & 0xF8) != 0x48 || p[1] != 0x8D || (p[2] & 0xC7) != 0x05) continue;
-        int32_t disp;
-        memcpy(&disp, p + 3, 4);
-        if ((uintptr_t)(p + 7 + disp) != g_respWrapperVt) continue;
-        if (p[7] != 0x48 || p[8] != 0x89 || p[9] != 0x07 || p[10] != 0xE9) continue;
-        int32_t rel;
-        memcpy(&rel, p + 11, 4);
-        return (uintptr_t)(p + 15 + rel);
+static uintptr_t FindDtorViaThunk(const std::vector<MemRange>& ranges) {
+    for (const MemRange& r : ranges) {
+        if (r.end - r.start < 15) continue;
+        const uint8_t* s = (const uint8_t*)r.start;
+        const uint8_t* end = s + (r.end - r.start) - 15;
+        for (const uint8_t* p = s; p <= end; ++p) {
+            if ((p[0] & 0xF8) != 0x48 || p[1] != 0x8D || (p[2] & 0xC7) != 0x05) continue;
+            int32_t disp;
+            memcpy(&disp, p + 3, 4);
+            if ((uintptr_t)(p + 7 + disp) != g_respWrapperVt) continue;
+            if (p[7] != 0x48 || p[8] != 0x89 || p[9] != 0x07 || p[10] != 0xE9) continue;
+            int32_t rel;
+            memcpy(&rel, p + 11, 4);
+            return (uintptr_t)(p + 15 + rel);
+        }
     }
     return 0;
 }
@@ -359,10 +409,11 @@ static uintptr_t FindDtorViaThunk(uintptr_t base, size_t size) {
 bool Resolve(uintptr_t base, size_t size, ParseFromArrayFn parse) {
     g_base = base;
     g_parseFromArray = parse;
+    const std::vector<MemRange> ranges = ReadableRanges(base, size);
 
-    void* writer = ScanSig(base, size, kWriterB, kWriterM, sizeof(kWriterB));
-    void* ctor   = ScanSig(base, size, kCtorB,   kCtorM,   sizeof(kCtorB));
-    void* init   = ScanSig(base, size, kInitB,   kInitM,   sizeof(kInitB));
+    void* writer = ScanSig(ranges, kWriterB, kWriterM, sizeof(kWriterB));
+    void* ctor   = ScanSig(ranges, kCtorB,   kCtorM,   sizeof(kCtorB));
+    void* init   = ScanSig(ranges, kInitB,   kInitM,   sizeof(kInitB));
 #if defined(__x86_64__)
     if (!writer || !ctor || !init) {
         LOG("[Stats] LivePlaytime: signature scan incomplete (writer=%p ctor=%p init=%p) -- live UI updates disabled",
@@ -374,19 +425,19 @@ bool Resolve(uintptr_t base, size_t size, ParseFromArrayFn parse) {
     g_msgCtor = (MsgCtorFn)ctor;
     g_msgInit = (MsgInitFn)init;
 
-    if (!ResolveVtableAndDescriptor(base, size)) {
+    if (!ResolveVtableAndDescriptor(ranges)) {
         LOG("[Stats] LivePlaytime: vtable/descriptor resolution failed -- live UI updates disabled");
         return false;
     }
 
-    uintptr_t dtor = FindDtorViaThunk(base, size);
+    uintptr_t dtor = FindDtorViaThunk(ranges);
     if (!dtor) {
         LOG("[Stats] LivePlaytime: wrapper dtor thunk not found -- live UI updates disabled");
         return false;
     }
     g_msgDtor = (MsgDtorFn)dtor;
 #else
-    void* dtor   = ScanSig(base, size, kDtorB,   kDtorM,   sizeof(kDtorB));
+    void* dtor   = ScanSig(ranges, kDtorB,   kDtorM,   sizeof(kDtorB));
     if (!writer || !ctor || !init || !dtor) {
         LOG("[Stats] LivePlaytime: signature scan incomplete (writer=%p ctor=%p init=%p dtor=%p) -- live UI updates disabled",
             writer, ctor, init, dtor);
@@ -398,7 +449,7 @@ bool Resolve(uintptr_t base, size_t size, ParseFromArrayFn parse) {
     g_msgInit = (MsgInitFn)init;
     g_msgDtor = (MsgDtorFn)dtor;
 
-    if (!ResolveVtableAndDescriptor(base, size)) {
+    if (!ResolveVtableAndDescriptor(ranges)) {
         LOG("[Stats] LivePlaytime: vtable/descriptor resolution failed -- live UI updates disabled");
         return false;
     }
