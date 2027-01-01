@@ -6,6 +6,7 @@
 
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
@@ -112,6 +113,72 @@ std::vector<uint8_t> BuildAppInfo(uint32_t appId, const std::string& appName,
     return out;
 }
 
+// Build a v42 appinfo shard (magic 0x0756442A) holding a single app.
+std::vector<uint8_t> BuildAppInfoShard(uint32_t appId, const std::string& appName,
+                                       const std::vector<std::vector<uint8_t>>& ruleEntries, StrTab& st) {
+    std::vector<uint8_t> savefiles;
+    for (const auto& e : ruleEntries) savefiles.insert(savefiles.end(), e.begin(), e.end());
+    std::vector<uint8_t> ufs;
+    KvSection(ufs, st, "savefiles", savefiles);
+    std::vector<uint8_t> commonBody;
+    KvString(commonBody, st, "name", appName);
+    std::vector<uint8_t> appinfoBody;
+    KvSection(appinfoBody, st, "common", commonBody);
+    KvSection(appinfoBody, st, "ufs", ufs);
+    std::vector<uint8_t> kv;
+    KvSection(kv, st, "appinfo", appinfoBody);
+    kv.push_back(0x08);
+
+    const uint32_t summarySize = 4 + 4 + 8 + 1 + 20 + 4 + 4 + 1 + 4 + 12 + 1 + 1;
+    uint32_t indexSize = 16 + summarySize;
+    uint32_t stringTableSize = 0;
+    for (const auto& s : st.strs) stringTableSize += (uint32_t)s.size() + 1;
+    uint32_t dataSize = 20 + (uint32_t)kv.size();
+
+    std::vector<uint8_t> out;
+    PutU32(out, 0x0756442Au); // magic
+    PutU32(out, 1);           // universe
+    PutU32(out, 0);           // shard index
+    PutU32(out, 256);         // shard count
+    PutU32(out, 1);           // app count
+    PutU32(out, indexSize);
+    PutU32(out, (uint32_t)st.strs.size());
+    PutU32(out, stringTableSize);
+    PutU32(out, dataSize);
+    PutU32(out, 0);           // index crc
+    PutU32(out, 0);           // header crc
+
+    PutU32(out, appId);
+    PutU32(out, 0);           // data offset
+    PutU32(out, dataSize);
+    PutU32(out, summarySize);
+    PutU32(out, 0);           // change number
+    PutU32(out, 0);           // last updated
+    PutU32(out, 0); PutU32(out, 0); // pics token
+    out.push_back(0);         // prerelease
+    out.insert(out.end(), 20, 0); // sha1
+    PutU32(out, 1);           // type
+    PutU32(out, 0);           // parent
+    out.push_back(0);         // exfgls
+    PutU32(out, 0);           // additional content count
+    PutI32(out, 0); PutI32(out, 0); PutI32(out, 0); // release states
+    out.push_back(0);         // release state override inverse
+    out.push_back(0);         // release state override countries (empty)
+
+    for (const auto& s : st.strs) PutStr(out, s);
+    out.insert(out.end(), 20, 0); // data entry sha1
+    out.insert(out.end(), kv.begin(), kv.end());
+    return out;
+}
+
+uint32_t ShardIndexForApp(uint32_t appId) {
+    uint32_t h = appId;
+    h ^= h >> 16; h *= 0x85EBCA6Bu;
+    h ^= h >> 13; h *= 0xC2B2AE35u;
+    h ^= h >> 16;
+    return h & 0xFFu;
+}
+
 void WriteFile(const fs::path& p, const std::vector<uint8_t>& data) {
     std::error_code ec;
     fs::create_directories(p.parent_path(), ec);
@@ -189,6 +256,34 @@ void TestRulesParsedFromAppInfo() {
         CHECK0(rules[1].platforms == 0xFFFFFFFFu); // absent platforms = all
     }
     CHECK0(AutoCloudScan::GetRules(Steam(), 888).empty()); // other app: no record
+}
+
+void TestShardedAppInfo() {
+    ResetTree();
+    PlantLibrary("", 777);
+    StrTab st;
+    auto blob = BuildAppInfoShard(777, "Test Game", {
+        RuleEntry(st, "GameInstall", "saves", "*.sav", false, {"linux"}),
+    }, st);
+    char name[32];
+    std::snprintf(name, sizeof(name), "appinfo_%02x.vdf", ShardIndexForApp(777));
+    WriteFile(fs::path(Steam()) / "appcache" / "appinfo" / name, blob);
+
+    CHECK0(AutoCloudScan::GetAppName(Steam(), 777) == "Test Game");
+    auto rules = AutoCloudScan::GetRules(Steam(), 777);
+    CHECK(rules.size() == 1, "rules=%zu expected 1 (shard)", rules.size());
+    if (!rules.empty()) {
+        CHECK0(rules[0].root == "GameInstall");
+        CHECK0(rules[0].path == "saves");
+        CHECK0(rules[0].pattern == "*.sav");
+    }
+    fs::path gameDir = fs::path(Steam()) / "steamapps" / "common" / "TestGame";
+    WriteText(gameDir / "saves" / "slot1.sav", "hello");
+    auto scan = AutoCloudScan::GetFileList(Steam(), 4242, 777);
+    CHECK0(scan.hasRules);
+    CHECK(scan.files.size() == 1, "files=%zu expected 1 (shard)", scan.files.size());
+    // Apps in a different shard aren't found.
+    CHECK0(AutoCloudScan::GetRules(Steam(), 778).empty());
 }
 
 void TestFileListScansDisk() {
@@ -288,6 +383,47 @@ void TestCorruptAppInfoDegrades() {
     CHECK0(AutoCloudScan::GetRules(Steam(), 777).empty());
 }
 
+void TestManualRulesNoAppInfo() {
+    ResetTree();
+    PlantLibrary("", 777);
+    fs::path cfg = fs::path(g_tmp) / "xdg";
+    WriteText(cfg / "CloudRedirect" / "manual_rules.json",
+              "{\n  \"777\": [\n    { \"root\": \"%GameInstall%\", \"path\": \"saves\", "
+              "\"pattern\": \"*.sav\", \"recursive\": true }\n  ]\n}\n");
+    const char* old = std::getenv("XDG_CONFIG_HOME");
+    std::string saved = old ? old : "";
+    setenv("XDG_CONFIG_HOME", cfg.c_str(), 1);
+
+    auto rules = AutoCloudScan::GetRules(Steam(), 777);
+    CHECK(rules.size() == 1, "rules=%zu expected 1 manual rule", rules.size());
+    if (!rules.empty()) {
+        CHECK0(rules[0].root == "GameInstall");
+        CHECK0(rules[0].path == "saves");
+        CHECK0(rules[0].pattern == "*.sav");
+        CHECK0(rules[0].recursive);
+        CHECK0(rules[0].platforms == 0xFFFFFFFFu);
+    }
+
+    fs::path gameDir = fs::path(Steam()) / "steamapps" / "common" / "TestGame";
+    WriteText(gameDir / "saves" / "a.sav", "a");
+    WriteText(gameDir / "saves" / "sub" / "b.sav", "bb");
+    WriteText(gameDir / "saves" / "note.txt", "no");
+    auto scan = AutoCloudScan::GetFileList(Steam(), 4242, 777);
+    CHECK0(scan.hasRules);
+    CHECK(scan.files.size() == 2, "files=%zu expected 2 manual", scan.files.size());
+    // Other apps still get nothing.
+    CHECK0(AutoCloudScan::GetRules(Steam(), 778).empty());
+
+    // Malformed / missing file degrades silently.
+    WriteText(cfg / "CloudRedirect" / "manual_rules.json", "{ not json");
+    CHECK0(AutoCloudScan::GetRules(Steam(), 777).empty());
+    fs::remove(cfg / "CloudRedirect" / "manual_rules.json");
+    CHECK0(AutoCloudScan::GetRules(Steam(), 777).empty());
+
+    if (saved.empty()) unsetenv("XDG_CONFIG_HOME");
+    else setenv("XDG_CONFIG_HOME", saved.c_str(), 1);
+}
+
 void ResetTree() {
     std::error_code ec;
     fs::remove_all(fs::path(Steam()), ec);
@@ -315,6 +451,8 @@ int main(int argc, char** argv) {
     if (run("TestFileListRecursiveFindsNested")) TestFileListRecursiveFindsNested();
     if (run("TestFileListRootCollisionAborts")) TestFileListRootCollisionAborts();
     if (run("TestCorruptAppInfoDegrades")) TestCorruptAppInfoDegrades();
+    if (run("TestShardedAppInfo")) TestShardedAppInfo();
+    if (run("TestManualRulesNoAppInfo")) TestManualRulesNoAppInfo();
 
     std::error_code ec;
     fs::remove_all(g_tmp, ec);
