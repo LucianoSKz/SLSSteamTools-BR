@@ -46,6 +46,24 @@ Também trava Online no próximo logon (`WantsOfflineMode`/`AutoLogin` em
 `loginusers.vdf` + `ePersonaState: 1`/`PersonaStateDesired: 1` no
 `localconfig.vdf`, com backup `.bak-forcar-online`; sem tocar no pin).
 
+### Saves de jogos sem Steam Cloud
+
+Jogos sem regras `ufs/savefiles` no `appinfo.vdf` (sem suporte a Steam Cloud)
+usam regras manuais em `~/.config/CloudRedirect/manual_rules.json`:
+
+```json
+{
+  "271590": [
+    { "root": "%GameInstall%", "path": "saves", "pattern": "*.sav", "recursive": true }
+  ]
+}
+```
+
+Chave = AppID; cada regra aceita `root` (com ou sem `%...%`, por exemplo
+`GameInstall`, `WinAppDataLocal`, `WinSavedGames`), `path`, `pattern` (padrão
+`*`) e `recursive` (padrão `false`). As regras somam-se às do `appinfo.vdf` e
+valem para apps do namespace (plugins Lua do SLSsteam / `AdditionalApps`).
+
 ## Remover
 
 ```sh

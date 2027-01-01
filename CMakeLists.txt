@@ -399,6 +399,7 @@ if(EXISTS ${CMAKE_SOURCE_DIR}/tests/autocloud_scan_tests.cpp)
         tests/autocloud_scan_tests.cpp
         src/common/autocloud_scan.cpp
         src/common/cloud_paths.cpp
+        src/common/json.cpp
         src/common/vdf.cpp
         src/platform/linux/platform_linux.cpp
     )
@@ -484,6 +485,7 @@ if(EXISTS ${CMAKE_SOURCE_DIR}/tests/local_storage_tests.cpp)
         src/common/local_storage.cpp
         src/common/autocloud_scan.cpp
         src/common/cloud_paths.cpp
+        src/common/json.cpp
         src/common/vdf.cpp
         src/platform/linux/platform_linux.cpp
     )
